@@ -109,16 +109,32 @@ These two items turn KaggleFleet from a single-run launcher into an unattended e
 
 ## Phase 3: Multi-Run & Multi-Account Scaling
 
-> **Status: implemented** (see `CHANGELOG.md`, *Unreleased*). Chaining, sweeps and the output bridge
-> are queue features, so they need a running `kfleet worker` or `kfleet serve`.
+> **Status: basic chaining is implemented; manifest-gated Long-Run implementation and offline tests are complete.** Chaining, sweeps and
+> the output bridge are queue features, so they need a running `kfleet worker` or `kfleet serve`. An approved live Kaggle Spike remains required before Long-Run production use.
 
-### 7. Auto-Resume Chaining for >12h Training Runs (`--max-chains`)
-- **Feasibility:** High (small–medium effort).
-- **Why here:** A specialized scheduler rule for Kaggle's 12-hour session limit (`config.KAGGLE_SESSION_LIMIT_SECONDS`).
-- **How to build:**
-  - Allow `kfleet run push train.ipynb --max-runtime 39600 --max-chains 3` (or `queue add`).
-  - When chunk *k* finishes (or reaches `--max-runtime`), the scheduler automatically submits chunk *k+1* on the **same account** and **same slug** with `--kernel-source <username>/<slug>` attached so `/kaggle/working/` checkpoints from chunk *k* appear under `/kaggle/input/<slug>/`.
-  - Support an optional stop condition (e.g., stop early if output contains a `DONE` marker file).
+### 7. Manifest-Gated Long-Run for Training Sessions (`--long-run`)
+- **Feasibility:** Medium; the queue already supports chained versions, but reliable resume needs an
+  explicit notebook checkpoint contract and live Kaggle validation.
+- **Existing behavior:** `--max-chains N` creates sequential jobs on the same account/slug and attaches
+  the previous notebook as a kernel source. This mechanism alone does not understand training state,
+  cannot detect arbitrary checkpoint variables, and does not guarantee a notebook has resumed correctly.
+- **Long-Run implementation:** Opt-in `kfleet queue add <notebook> --max-chains N --long-run` pins one
+  immutable local notebook snapshot for the chain. Each successor waits for the previous job's complete
+  output, validates `kagglefleet_longrun_manifest.json` and the SHA-256-verified
+  `kagglefleet_checkpoint.zip`, and proceeds only for a `yielded/running` experiment. A
+  `completed/completed` manifest ends the remaining chain. Missing, stale, or mismatched output fails
+  closed.
+- **Notebook contract:** The E10 CSDB CIFAR-10 notebook is the first reference template. It retains its
+  training structure and research outputs while adding a Long-Run bootstrap, parent checkpoint restore,
+  cooperative yield, and manifest/bundle finalization. Arbitrary notebooks are not auto-detected; they
+  must implement the protocol. E7.3 and E7-M7 are future ports after E10 passes its live Spike.
+- **Runtime policy:** initial cooperative budget is 11 hours for CPU/GPU and 8 hours for TPU. The TPU
+  budget and 20-minute finalization reserve are provisional. Do not pass `--max-runtime` with
+  `--long-run`, because it maps to Kaggle's hard session timeout and can kill finalization.
+- **Current limitations:** Long-Run requires auto-downloaded outputs and a CLI-backed account. MCP selected-file output retrieval cannot assemble, extract, or validate the complete parent checkpoint bundle, so MCP-backed accounts are rejected for this mode.
+- **Required before production:** an approved CPU Spike must verify same-slug self-reference, mounted
+  version and path, parent manifest discovery, checkpoint restore, and output retention. Offline tests
+  do not establish those Kaggle platform behaviors. See [`LONG_RUN.md`](LONG_RUN.md).
 
 ### 8. Parameterized Runs & Hyperparameter Sweeps (`--param` / `--grid`)
 - **Feasibility:** High (medium effort, 100% stdlib).
@@ -189,7 +205,7 @@ These two items turn KaggleFleet from a single-run launcher into an unattended e
   1. **Safe metadata export (`kfleet account export --format json|csv`):** Exports non-secret inventory (`id`, `username`, `label`, `auth_type`, `status`, `quota_notes`, weekly usage). Safe for `--json` and team audits.
   2. **Encrypted credential migration bundle (`kfleet account export --include-secrets -o fleet-backup.enc` & `kfleet account restore`):**
      - **CLI-only:** Must never be exposed in the web panel or `/api/*` (`_public()` in [api_handlers.py](../src/kaggle_fleet/server/api_handlers.py) and [SECURITY.md](../SECURITY.md)).
-     - **Encrypted at rest:** Since Python's stdlib lacks AES-GCM, shell out to `openssl` (AES-256-GCM with PBKDF2) or `gpg --symmetric` with an interactive passphrase, writing files with `0600` permissions (never printing credentials to stdout).
+     - **Encrypted at rest:** The implemented OpenSSL format uses AES-256-CBC with PBKDF2-derived key material and HMAC-SHA256 (encrypt-then-MAC). Files are written with `0600` permissions; credentials are never printed to stdout.
      - **OAuth caveat:** Because `AccountManager.pull_refreshed_credentials()` updates OAuth refresh tokens as the CLI runs, older backups can become stale if the original machine keeps refreshing tokens.
 
 ### 15. First-Class MCP Server (`kfleet mcp`)

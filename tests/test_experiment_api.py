@@ -36,9 +36,31 @@ class FakeAdapter:
         return job
 
 
+class FakeSessionController:
+    supports_exact_session_cancellation = True
+
+    def __init__(self):
+        self.cancel_calls = []
+
+    def get_notebook_info(self, owner, slug):
+        from types import SimpleNamespace
+        return SimpleNamespace(owner=owner, slug=slug, current_version=23)
+
+    def get_status_for_version(self, owner, slug, version):
+        from types import SimpleNamespace
+        return SimpleNamespace(
+            owner=owner, slug=slug, version=int(version), raw_status="QUEUED",
+            status=JobStatus.QUEUED, uncertain=False, failure_message=None,
+        )
+
+    def cancel_session_for_version(self, owner, slug, version):
+        self.cancel_calls.append((owner, slug, version))
+        return {}
+
+
 class TestExperimentApi(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.tmp = Path(tempfile.mkdtemp())
         self.notebooks_dir = self.tmp / "notebooks" / "current"
         self.notebooks_dir.mkdir(parents=True)
 
@@ -119,6 +141,61 @@ class TestExperimentApi(unittest.TestCase):
         }
         body.update(overrides)
         return self.api.dispatch("POST", "/api/preflight", body_data=body)
+
+    def test_jobs_api_exposes_restart_and_accepts_confirmed_restart(self):
+        from kaggle_fleet.restart_manager import QueuedJobRestarter
+
+        job = JobRecord(
+            id="job_api_queued",
+            account_id=self.account.id,
+            username=self.account.username,
+            kernel_slug="api-test-stable",
+            kernel_id=f"{self.account.username}/api-test-stable",
+            title="API restart target",
+            notebook_path=str(self.notebook_path),
+            staging_path=str(self.tmp / "staging"),
+            status=JobStatus.QUEUED,
+            remote_version_after="23",
+            remote_version_source="push_ack",
+            submission_phase="acknowledged",
+            auto_download=False,
+        )
+        self.runner.save_job(job)
+        session_controller = FakeSessionController()
+        from types import SimpleNamespace
+        self.accounts.run_kaggle = lambda account, args, timeout=60: SimpleNamespace(
+            returncode=0,
+            stdout=(
+                f"{account.username}/{job.kernel_slug} has status "
+                "\"KernelWorkerStatus.QUEUED\""
+            ),
+            stderr="",
+        )
+        self.api.restarter = QueuedJobRestarter(
+            self.runner,
+            session_controllers={self.account.id: session_controller},
+        )
+
+        status, payload = self.api.dispatch("GET", "/api/runs", query_string="status=QUEUED")
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["jobs"][0]["restart_available"])
+
+        status, payload = self.api.dispatch(
+            "POST", f"/api/runs/{job.id}/restart", body_data={"confirm": True}
+        )
+        self.assertEqual(status, 202, payload)
+        self.assertEqual(payload["restart_state"], "cancel_requested")
+        self.assertEqual(
+            session_controller.cancel_calls,
+            [(self.account.username, job.kernel_slug, "23")],
+        )
+
+    def test_restart_api_requires_explicit_confirmation(self):
+        status, payload = self.api.dispatch(
+            "POST", "/api/runs/job_missing/restart", body_data={"confirm": False}
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("confirm", payload["error"])
 
     def test_preflight_confirm_preserves_options_and_transformed_hash(self):
         status, payload = self.preflight(
@@ -207,6 +284,46 @@ class TestExperimentApi(unittest.TestCase):
         status, payload = self.preflight(params=["not valid=3"])
         self.assertEqual(status, 400, payload)
         self.assertEqual(self.api.controller.list(), [])
+
+    def test_acknowledged_status_reconciliation_preserves_push_ack_version(self):
+        status, prepared = self.preflight()
+        self.assertEqual(status, 200, prepared)
+        status, submitted = self.api.dispatch(
+            "POST",
+            f"/api/confirmations/{prepared['confirmation_id']}/confirm",
+            body_data={"token": prepared["token"]},
+        )
+        self.assertEqual(status, 201, submitted)
+        job_id = submitted["job"]["id"]
+        job = self.runner.get_job(job_id)
+        job.submission_phase = "acknowledged"
+        job.remote_version_after = "1"
+        job.remote_version_source = "push_ack"
+        job.status = JobStatus.UNKNOWN
+        job.status_uncertain = True
+        job.error_message = "simulated status polling failure"
+        self.runner.save_job(job)
+
+        status, resolved = self.api.dispatch(
+            "POST",
+            f"/api/confirmations/{prepared['confirmation_id']}/reconcile",
+            body_data={
+                "resolution": "acknowledged_status",
+                "acknowledgement": "I_VERIFIED_THIS_EXACT_KERNEL_VERSION_ON_KAGGLE",
+                "remote_version_id": job.remote_version_after,
+                "observed_status": JobStatus.QUEUED,
+                "note": "Verified the exact push-acknowledged version; Kaggle shows queued.",
+            },
+        )
+        self.assertEqual(status, 200, resolved)
+        self.assertEqual(resolved["job"]["status"], JobStatus.QUEUED)
+        self.assertEqual(resolved["job"]["remote_version_source"], "push_ack")
+        self.assertEqual(resolved["job"]["remote_version_after"], job.remote_version_after)
+        self.assertEqual(resolved["confirmation"]["status"], "consumed")
+        self.assertFalse(resolved["confirmation"]["outcome_uncertain"])
+        self.assertEqual(
+            resolved["confirmation"]["last_observed_status"], JobStatus.QUEUED
+        )
 
     def test_submitted_reconciliation_attaches_operator_verified_version(self):
         class UnknownAdapter:
@@ -377,10 +494,10 @@ class TestExperimentApi(unittest.TestCase):
         self.assertIs(api.output_manager.adapter, output_adapter)
         self.assertIs(api.monitor.status_provider, status_provider)
 
-    def test_bulk_download_route_is_disabled(self):
+    def test_bulk_download_route_requires_explicit_file_selection(self):
         status, payload = self.api.dispatch("POST", "/api/runs/job_1/download")
-        self.assertEqual(status, 410, payload)
-        self.assertTrue(payload["zip_only"])
+        self.assertEqual(status, 400, payload)
+        self.assertIn("files", payload["error"])
 
     def test_outputs_route_requires_exact_version_and_uses_injected_adapter(self):
         job = JobRecord(
@@ -462,8 +579,8 @@ class TestExperimentApi(unittest.TestCase):
                 return destination
 
         self.api.output_manager.adapter = FakeOutputAdapter()
-        destination = self.tmp / "zip-destination"
-        destination.mkdir()
+        destination = self.runner.outputs_dir / "zip-destination"
+        destination.mkdir(parents=True)
         status, payload = self.api.dispatch(
             "POST",
             f"/api/runs/{job.id}/download-zip",
@@ -513,6 +630,234 @@ class TestExperimentApi(unittest.TestCase):
             Path(payload["record"]["local_file_path"]),
             expected_dir / "metrics.zip",
         )
+
+    def test_download_multiple_zips_route_uses_selected_version_and_destination(self):
+        import zipfile
+        from kaggle_fleet.output_manager import RemoteOutput
+
+        job = JobRecord(
+            id="job_zip_multi", account_id=self.account.id, username="api-test-user",
+            kernel_slug="api-test-multi", kernel_id="api-test-user/api-test-multi",
+            title="Multi ZIP test", notebook_path="", staging_path="",
+            status=JobStatus.COMPLETE, remote_version_after="17",
+            remote_version_source="push_ack",
+        )
+        self.runner.save_job(job)
+
+        class FakeOutputAdapter:
+            def __init__(inner_self):
+                inner_self.list_calls = []
+                inner_self.download_calls = []
+
+            def list_outputs(inner_self, selected_job, version):
+                inner_self.list_calls.append((selected_job.id, version))
+                return [RemoteOutput("metrics.zip", 128), RemoteOutput("plots.zip", 256),
+                        RemoteOutput("weights.pt", 512)]
+
+            def download_output_zip(inner_self, selected_job, version, remote_name, destination):
+                inner_self.download_calls.append((selected_job.id, version, remote_name))
+                with zipfile.ZipFile(destination, "w") as archive:
+                    archive.writestr(f"{remote_name}.json", "{}")
+                return destination
+
+        adapter = FakeOutputAdapter()
+        self.api.output_manager.adapter = adapter
+        destination = self.runner.outputs_dir / "multi-zip-destination"
+        destination.mkdir(parents=True)
+        status, payload = self.api.dispatch(
+            "POST",
+            f"/api/runs/{job.id}/download-zip",
+            body_data={
+                "zips": ["metrics.zip", "plots.zip"],
+                "destination": str(destination),
+                "version": "17",
+            },
+        )
+
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["success"])
+        self.assertEqual(payload["downloaded_files"], ["metrics.zip", "plots.zip"])
+        self.assertEqual(adapter.list_calls, [(job.id, "17")])
+        self.assertEqual(adapter.download_calls, [
+            (job.id, "17", "metrics.zip"),
+            (job.id, "17", "plots.zip"),
+        ])
+        self.assertTrue(zipfile.is_zipfile(destination / "metrics.zip"))
+        self.assertTrue(zipfile.is_zipfile(destination / "plots.zip"))
+        self.assertFalse((destination / "weights.pt").exists())
+
+    def test_download_multiple_zips_route_rejects_unlisted_file(self):
+        from kaggle_fleet.output_manager import RemoteOutput
+
+        job = JobRecord(
+            id="job_zip_multi_invalid", account_id=self.account.id, username="api-test-user",
+            kernel_slug="api-test-multi-invalid", kernel_id="api-test-user/api-test-multi-invalid",
+            title="Multi ZIP invalid test", notebook_path="", staging_path="",
+            status=JobStatus.COMPLETE, remote_version_after="18",
+            remote_version_source="push_ack",
+        )
+        self.runner.save_job(job)
+
+        class FakeOutputAdapter:
+            def __init__(inner_self):
+                inner_self.download_calls = []
+
+            def list_outputs(inner_self, selected_job, version):
+                return [RemoteOutput("metrics.zip", 128)]
+
+            def download_output_zip(inner_self, selected_job, version, remote_name, destination):
+                inner_self.download_calls.append(remote_name)
+                return destination
+
+        adapter = FakeOutputAdapter()
+        self.api.output_manager.adapter = adapter
+        destination = self.runner.outputs_dir / "multi-zip-invalid-destination"
+        destination.mkdir(parents=True)
+        status, payload = self.api.dispatch(
+            "POST",
+            f"/api/runs/{job.id}/download-zip",
+            body_data={
+                "zips": ["metrics.zip", "not-listed.zip"],
+                "destination": str(destination),
+                "version": "18",
+            },
+        )
+
+        self.assertEqual(status, 400, payload)
+        self.assertIn("not in the selected Kaggle version", payload["error"])
+        self.assertEqual(adapter.download_calls, [])
+        self.assertFalse(list(destination.iterdir()))
+
+    def test_api_download_rejects_destination_outside_outputs_root(self):
+        from kaggle_fleet.output_manager import RemoteOutput
+
+        job = JobRecord(
+            id="job_download_outside_root", account_id=self.account.id,
+            username="api-test-user", kernel_slug="api-test-outside",
+            kernel_id="api-test-user/api-test-outside", title="Outside root",
+            notebook_path="", staging_path="", status=JobStatus.COMPLETE,
+            remote_version_after="19", remote_version_source="push_ack",
+        )
+        self.runner.save_job(job)
+
+        class NoTransferAdapter:
+            called = False
+
+            def list_outputs(inner_self, selected_job, version):
+                inner_self.called = True
+                return [RemoteOutput("metrics.zip", 10)]
+
+        adapter = NoTransferAdapter()
+        self.api.output_manager.adapter = adapter
+        outside = self.tmp / "outside-output-root"
+        outside.mkdir()
+
+        code, data = self.api.dispatch(
+            "POST", f"/api/runs/{job.id}/download-zip",
+            body_data={"zip": "metrics.zip", "destination": str(outside), "version": "19"},
+        )
+        self.assertEqual(code, 400)
+        self.assertIn("inside KaggleFleet outputs_dir", data["error"])
+        self.assertFalse(adapter.called, "reject the path before contacting Kaggle")
+        self.assertEqual(list(outside.iterdir()), [])
+
+        code, data = self.api.dispatch(
+            "POST", f"/api/runs/{job.id}/download",
+            body_data={"files": ["metrics.zip"], "destination": str(outside), "version": "19"},
+        )
+        self.assertEqual(code, 400)
+        self.assertIn("inside KaggleFleet outputs_dir", data["error"])
+
+    def test_api_download_accepts_relative_destination_under_outputs_root(self):
+        import zipfile
+        from kaggle_fleet.output_manager import RemoteOutput
+
+        job = JobRecord(
+            id="job_download_relative", account_id=self.account.id,
+            username="api-test-user", kernel_slug="api-test-relative",
+            kernel_id="api-test-user/api-test-relative", title="Relative destination",
+            notebook_path="", staging_path="", status=JobStatus.COMPLETE,
+            remote_version_after="20", remote_version_source="push_ack",
+        )
+        self.runner.save_job(job)
+
+        class FakeOutputAdapter:
+            def list_outputs(inner_self, selected_job, version):
+                return [RemoteOutput("metrics.zip", 32)]
+
+            def download_output_zip(inner_self, selected_job, version, remote_name, destination):
+                with zipfile.ZipFile(destination, "w") as archive:
+                    archive.writestr("metrics.json", "{}")
+                return destination
+
+        self.api.output_manager.adapter = FakeOutputAdapter()
+        relative = "relative-downloads/seed-20"
+        expected = self.runner.outputs_dir / relative
+        code, payload = self.api.dispatch(
+            "POST", f"/api/runs/{job.id}/download-zip",
+            body_data={"zip": "metrics.zip", "destination": relative, "version": "20"},
+        )
+        self.assertEqual(code, 200, payload)
+        self.assertTrue((expected / "metrics.zip").is_file())
+        self.assertEqual(Path(payload["record"]["destination_directory"]), expected)
+
+    def test_api_download_rejects_symlinked_destination(self):
+        job = JobRecord(
+            id="job_download_symlink", account_id=self.account.id,
+            username="api-test-user", kernel_slug="api-test-symlink",
+            kernel_id="api-test-user/api-test-symlink", title="Symlink destination",
+            notebook_path="", staging_path="", status=JobStatus.COMPLETE,
+            remote_version_after="21", remote_version_source="push_ack",
+        )
+        self.runner.save_job(job)
+        outside = self.tmp / "symlink-outside"
+        outside.mkdir()
+        link = self.runner.outputs_dir / "symlink-download"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except OSError:
+            self.skipTest("directory symlinks are unavailable in this environment")
+
+        code, data = self.api.dispatch(
+            "POST", f"/api/runs/{job.id}/download",
+            body_data={"files": ["metrics.json"], "destination": str(link), "version": "21"},
+        )
+        self.assertEqual(code, 400)
+        self.assertIn("symbolic link", data["error"].lower())
+
+    def test_jobs_api_filters_by_account_and_status(self):
+        running = JobRecord(
+            id="job_filter_running", account_id=self.account.id, username=self.account.username,
+            kernel_slug="filter-running", kernel_id=f"{self.account.username}/filter-running",
+            title="running-filter", notebook_path="", staging_path="",
+            status=JobStatus.RUNNING, accelerator="NvidiaTeslaT4", enable_gpu=True,
+        )
+        complete = JobRecord(
+            id="job_filter_complete", account_id=self.account.id, username=self.account.username,
+            kernel_slug="filter-complete", kernel_id=f"{self.account.username}/filter-complete",
+            title="complete-filter", notebook_path="", staging_path="",
+            status=JobStatus.COMPLETE, accelerator="NvidiaTeslaT4", enable_gpu=True,
+        )
+        error = JobRecord(
+            id="job_filter_error", account_id=self.account.id, username=self.account.username,
+            kernel_slug="filter-error", kernel_id=f"{self.account.username}/filter-error",
+            title="error-filter", notebook_path="", staging_path="",
+            status=JobStatus.ERROR, accelerator="NvidiaTeslaT4", enable_gpu=True,
+        )
+        for job in (running, complete, error):
+            self.runner.save_job(job)
+
+        status, payload = self.api.dispatch(
+            "GET",
+            "/api/runs",
+            query_string=f"account={self.account.id}&status=RUNNING",
+        )
+
+        self.assertEqual(status, 200, payload)
+        self.assertEqual([job["id"] for job in payload["jobs"]], [running.id])
+        self.assertEqual(payload["total"], 1)
+        self.assertEqual(payload["counts"]["RUNNING"], 1)
 
     def test_legacy_direct_run_endpoint_remains_disabled(self):
         status, payload = self.api.dispatch(

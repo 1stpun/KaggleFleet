@@ -88,7 +88,8 @@ class TestMCPRedirectDownloader(unittest.TestCase):
         ])
         downloader = MCPRedirectDownloader(opener=opener, max_bytes=1024 * 1024)
         with tempfile.TemporaryDirectory() as directory:
-            dest = Path(directory).resolve() / "stats.zip"
+            directory = str(Path(directory).resolve())
+            dest = Path(directory) / "stats.zip"
             result = downloader.download(
                 "https://www.kaggleusercontent.com/start?signature=private", dest
             )
@@ -107,10 +108,11 @@ class TestMCPRedirectDownloader(unittest.TestCase):
         })])
         downloader = MCPRedirectDownloader(opener=opener)
         with tempfile.TemporaryDirectory() as directory:
+            directory = str(Path(directory).resolve())
             with self.assertRaisesRegex(MCPDownloadError, "host allow-list"):
                 downloader.download(
                     "https://www.kaggleusercontent.com/start.zip?sig=secret",
-                    Path(directory).resolve() / "stats.zip",
+                    Path(directory) / "stats.zip",
                 )
         self.assertEqual(len(opener.requests), 1)
 
@@ -123,14 +125,16 @@ class TestMCPRedirectDownloader(unittest.TestCase):
             "https://example.com/file.zip",
         )
         with tempfile.TemporaryDirectory() as directory:
+            directory = str(Path(directory).resolve())
             for url in bad_urls:
                 with self.subTest(url=url):
                     with self.assertRaises(MCPDownloadError):
-                        downloader.download(url, Path(directory).resolve() / "stats.zip")
+                        downloader.download(url, Path(directory) / "stats.zip")
         self.assertEqual(downloader.allowed_hosts, frozenset({"www.kaggleusercontent.com"}))
 
     def test_rejects_oversize_and_invalid_zip_responses(self):
         with tempfile.TemporaryDirectory() as directory:
+            directory = str(Path(directory).resolve())
             too_large = FakeOpener([FakeResponse(
                 b"x" * 100,
                 headers={"Content-Length": "100"},
@@ -138,25 +142,26 @@ class TestMCPRedirectDownloader(unittest.TestCase):
             with self.assertRaisesRegex(MCPDownloadError, "size limit"):
                 MCPRedirectDownloader(opener=too_large, max_bytes=50).download(
                     "https://www.kaggleusercontent.com/oversize.zip",
-                    Path(directory).resolve() / "oversize.zip",
+                    Path(directory) / "oversize.zip",
                 )
             invalid = FakeOpener([FakeResponse(b"not a zip")])
             with self.assertRaisesRegex(MCPDownloadError, "valid ZIP"):
                 MCPRedirectDownloader(opener=invalid).download(
                     "https://www.kaggleusercontent.com/invalid.zip",
-                    Path(directory).resolve() / "invalid.zip",
+                    Path(directory) / "invalid.zip",
                 )
-            self.assertEqual(list(Path(directory).resolve().iterdir()), [])
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_rejects_length_mismatch_and_redirect_loop(self):
         with tempfile.TemporaryDirectory() as directory:
+            directory = str(Path(directory).resolve())
             truncated = FakeOpener([FakeResponse(
                 _zip_bytes(), headers={"Content-Length": str(len(_zip_bytes()) + 10)}
             )])
             with self.assertRaisesRegex(MCPDownloadError, "truncated"):
                 MCPRedirectDownloader(opener=truncated).download(
                     "https://www.kaggleusercontent.com/truncated.zip",
-                    Path(directory).resolve() / "truncated.zip",
+                    Path(directory) / "truncated.zip",
                 )
             loop = FakeOpener([
                 FakeResponse(status=302, headers={"Location": "https://www.kaggleusercontent.com/a.zip"}),
@@ -164,21 +169,28 @@ class TestMCPRedirectDownloader(unittest.TestCase):
             with self.assertRaisesRegex(MCPDownloadError, "redirect loop"):
                 MCPRedirectDownloader(opener=loop).download(
                     "https://www.kaggleusercontent.com/a.zip",
-                    Path(directory).resolve() / "loop.zip",
+                    Path(directory) / "loop.zip",
                 )
-            self.assertEqual(list(Path(directory).resolve().iterdir()), [])
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
-    def test_refuses_existing_destination_and_non_zip_name(self):
+    def test_refuses_existing_destination_and_accepts_individual_file_name(self):
         with tempfile.TemporaryDirectory() as directory:
-            dest = Path(directory).resolve() / "exists.zip"
+            directory = str(Path(directory).resolve())
+            dest = Path(directory) / "exists.zip"
             dest.write_bytes(b"existing")
             downloader = MCPRedirectDownloader(opener=FakeOpener([]))
             with self.assertRaisesRegex(MCPDownloadError, "already exists"):
                 downloader.download("https://www.kaggleusercontent.com/a.zip", dest)
-            with self.assertRaisesRegex(MCPDownloadError, "Only .zip"):
-                downloader.download(
-                    "https://www.kaggleusercontent.com/a.zip", Path(directory).resolve() / "a.pt"
-                )
+
+            csv_dest = Path(directory) / "metrics.csv"
+            csv_downloader = MCPRedirectDownloader(
+                opener=FakeOpener([FakeResponse(b"epoch,loss\n1,0.2\n")])
+            )
+            result = csv_downloader.download(
+                "https://www.kaggleusercontent.com/metrics.csv", csv_dest
+            )
+            self.assertEqual(result, csv_dest)
+            self.assertEqual(csv_dest.read_text(), "epoch,loss\n1,0.2\n")
 
 
 class TestAccountRoutedOutputAdapter(unittest.TestCase):
@@ -222,7 +234,8 @@ class TestMCPOutputAdapter(unittest.TestCase):
         listed = adapter.list_outputs(job, "7")
         self.assertEqual([item.name for item in listed], ["stats.zip"])
         with tempfile.TemporaryDirectory() as directory:
-            dest = Path(directory).resolve() / "stats.zip"
+            directory = str(Path(directory).resolve())
+            dest = Path(directory) / "stats.zip"
             self.assertEqual(adapter.download_output_zip(job, "7", "stats.zip", dest), dest)
             self.assertTrue(zipfile.is_zipfile(dest))
         download_call = [call for call in transport.calls if call[0] == "download_notebook_output"][0]
@@ -244,6 +257,22 @@ class TestMCPOutputAdapter(unittest.TestCase):
         )
         with self.assertRaisesRegex(MCPDownloadError, "exact recorded"):
             adapter.list_outputs(job, "8")
+        self.assertEqual(transport.calls, [])
+
+    def test_operator_attested_version_authorizes_only_its_exact_mcp_output(self):
+        transport = FakeMCPTransport({})
+        client = KaggleMCPReadOnlyAdapter(transport)
+        adapter = MCPOutputAdapter(client, account_id="acc-1")
+        job = JobRecord(
+            id="job-attested", account_id="acc-1", username="alice", kernel_slug="demo",
+            kernel_id="alice/demo", title="Demo", notebook_path="demo.ipynb",
+            staging_path="/tmp/demo.ipynb", remote_version_after="7",
+            remote_version_source="operator_attestation",
+        )
+
+        adapter._assert_job_binding(job, "7")
+        with self.assertRaisesRegex(MCPDownloadError, "exact recorded"):
+            adapter._assert_job_binding(job, "8")
         self.assertEqual(transport.calls, [])
 
     def test_unverified_run_version_cannot_authorize_mcp_output(self):

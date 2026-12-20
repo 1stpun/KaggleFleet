@@ -402,6 +402,17 @@ class TestMCPHTTPTransport(unittest.TestCase):
             transport.call_tool("save_notebook", {"request": {"text": "..."}})
         self.assertEqual(self.server.requests, [])
 
+    def test_transport_rejects_session_cancellation_before_network(self):
+        transport = self.transport()
+        with self.assertRaisesRegex(ValueError, "read-only"):
+            transport.call_tool(
+                "cancel_notebook_session", {"request": {"kernelSessionId": 17}}
+            )
+        self.assertEqual(self.server.requests, [])
+        with self.assertRaisesRegex(ValueError, "read-only"):
+            transport.call_tool("save_notebook", {"request": {"id": 1}})
+        self.assertEqual(self.server.requests, [])
+
     def test_initializes_and_carries_auth_session_and_protocol_headers(self):
         transport = self.transport()
         result = transport.call_tool("get_notebook_info", {"request": {"userName": "alice"}})

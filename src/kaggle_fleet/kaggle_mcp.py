@@ -71,7 +71,7 @@ class MCPVersionStatus:
     status: str
     uncertain: bool
     failure_message: str | None = None
-    scope: str = "server_version_label"
+    scope: str = "latest_session_version_guarded_not_server_pinned"
 
 
 @dataclass(frozen=True)
@@ -123,6 +123,8 @@ class MCPDownloadRedirect:
 
 _STATUS_MAP = {
     "QUEUED": JobStatus.QUEUED,
+    "CANCEL_REQUESTED": JobStatus.QUEUED,
+    "CANCEL_ACKNOWLEDGED": JobStatus.CANCELLED,
     "RUNNING": JobStatus.RUNNING,
     "COMPLETE": JobStatus.COMPLETE,
     "ERROR": JobStatus.ERROR,
@@ -130,12 +132,16 @@ _STATUS_MAP = {
 
 
 class KaggleMCPReadOnlyAdapter:
-    """Strict read-only adapter for the public Kaggle MCP notebook tools.
+    """Read/status/output adapter for the public Kaggle MCP API.
 
     The injected transport must implement ``call_tool(name, arguments)`` and
     return a mapping corresponding to the tool's structured response. No
-    credential is accepted or stored by this adapter.
+    credential is accepted or stored by this adapter. Exact-session cancellation
+    is disabled because public notebook/version/status responses do not expose
+    the ``kernelSessionId`` required by Kaggle's cancellation tool.
     """
+
+    supports_exact_session_cancellation = False
 
     def __init__(
         self,
@@ -285,21 +291,52 @@ class KaggleMCPReadOnlyAdapter:
         slug: str,
         version: int | str,
     ) -> MCPVersionStatus:
-        """Read session status using Kaggle's explicit version selector."""
+        """Read status using the captured version selector, with a guarded fallback.
+
+        The user's 30-Nov runtime capture exposed ``versionLabel``. The currently
+        published Kaggle MCP reference documents only owner/slug for this tool.
+        Prefer the captured exact-version request; if the tool rejects it, retry
+        with the published request shape only while current_version_number still
+        matches the push acknowledgement. Both paths are checked before/after.
+        """
         owner, slug = self._validate_owner_slug(owner, slug)
         expected = self._positive_version(version)
+        self._assert_current_version(owner, slug, expected, "before status lookup")
 
-        response = self._call(
-            "get_notebook_session_status",
-            {
-                "request": {
-                    "userName": owner,
-                    "kernelSlug": slug,
-                    "versionLabel": f"v{expected}",
-                    "hasVersionLabel": True,
-                }
-            },
-        )
+        # The user's 30-Nov runtime capture exposed a versionLabel selector,
+        # while Kaggle's published MCP reference currently documents only the
+        # owner/slug fields. Prefer the captured selector, but fall back to the
+        # published shape only after re-checking the current version. Both paths
+        # are bracketed by version checks; neither silently reads a newer run.
+        try:
+            response = self._call(
+                "get_notebook_session_status",
+                {
+                    "request": {
+                        "userName": owner,
+                        "kernelSlug": slug,
+                        "versionLabel": f"v{expected}",
+                        "hasVersionLabel": True,
+                    }
+                },
+            )
+            scope = "server_version_label"
+        except MCPToolError:
+            self._assert_current_version(
+                owner, slug, expected, "before unversioned status fallback"
+            )
+            response = self._call(
+                "get_notebook_session_status",
+                {
+                    "request": {
+                        "userName": owner,
+                        "kernelSlug": slug,
+                    }
+                },
+            )
+            scope = "latest_session_version_guarded_not_server_pinned"
+
+        self._assert_current_version(owner, slug, expected, "after status lookup")
 
         raw_status = response.get("status")
         if not isinstance(raw_status, str) or not raw_status.strip():
@@ -321,7 +358,30 @@ class KaggleMCPReadOnlyAdapter:
             status=normalized,
             uncertain=uncertain,
             failure_message=str(failure) if failure else None,
-            scope="server_version_label",
+            scope=scope,
+        )
+
+    def cancel_session_for_version(
+        self,
+        owner: str,
+        slug: str,
+        version: int | str,
+    ) -> Mapping[str, Any]:
+        """Fail closed rather than treating a notebook version as a session ID.
+
+        Kaggle's public cancellation request requires ``kernelSessionId``.
+        The ``kernels push`` acknowledgement contains a notebook version, while
+        public notebook metadata and session-status responses do not expose the
+        active session ID. A notebook version or metadata ID is not a session ID.
+        No cancellation request is sent by this method.
+        """
+        self._validate_owner_slug(owner, slug)
+        self._positive_version(version)
+        raise MCPToolError(
+            "Safe Kaggle session cancellation is unavailable: the public MCP API "
+            "requires kernelSessionId, but KaggleFleet only has the acknowledged "
+            "notebook version. Version numbers and notebook metadata IDs are not "
+            "session IDs; no cancellation request was sent."
         )
 
     def list_session_output_for_version(
@@ -417,7 +477,13 @@ class KaggleMCPReadOnlyAdapter:
         file_path: str,
         version: int | str,
     ) -> MCPDownloadRedirect:
-        """Request one ZIP for one exact version; return an unlogged redirect handle."""
+        """Request one file for one exact version; return an unlogged redirect handle.
+
+        Unlike status and session-output listing, Kaggle documents an explicit
+        ``version_number`` on download_notebook_output. The requested version
+        is therefore pinned by the download request itself; requiring it to be
+        the notebook's *current* version incorrectly blocks historical outputs.
+        """
         owner, slug = self._validate_owner_slug(owner, slug)
         expected = self._positive_version(version)
         path = str(file_path or "").strip()
@@ -428,11 +494,11 @@ class KaggleMCPReadOnlyAdapter:
             or relative.is_absolute()
             or "\\" in path
             or any(part in ("", ".", "..") for part in raw_parts)
-            or not path.lower().endswith(".zip")
         ):
-            raise ValueError("file_path must be a safe relative path to one .zip file.")
+            raise ValueError("file_path must be a safe relative path to one output file.")
+        if relative.suffix.lower() in {".pt", ".pth", ".ckpt", ".bin"}:
+            raise ValueError("Checkpoint outputs are excluded from remote downloads.")
 
-        self._assert_current_version(owner, slug, expected, "before output download")
         response = self._call(
             "download_notebook_output",
             {
@@ -464,7 +530,6 @@ class KaggleMCPReadOnlyAdapter:
         if not safe_redirect:
             raise MCPResponseError("download_notebook_output returned an unsafe redirect URL.")
 
-        self._assert_current_version(owner, slug, expected, "after output download request")
         return MCPDownloadRedirect(url, owner, slug, expected, path)
 
     def _assert_current_version(

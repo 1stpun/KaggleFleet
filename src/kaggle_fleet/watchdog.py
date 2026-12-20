@@ -19,10 +19,11 @@ It holds no credentials.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 import math
 from typing import TYPE_CHECKING, Any
 
+from .auth_probe import classify_auth_probe
 from .kaggle_runner import quota_info
 from .models import QueueState, utc_now_iso
 
@@ -33,15 +34,6 @@ WATCHDOG_FILE = "watchdog.json"
 DEFAULT_SETTINGS = {"auth_check_hours": 6.0, "digest_hours_before_reset": 24.0}
 MIN_AUTH_CHECK_HOURS = 0.25
 
-# Probe output that means "could not ask", not "credentials rejected".
-_TRANSIENT = ("timed out", "timeout", "connection", "temporary failure", "name resolution",
-              "max retries", "network is unreachable", "too many requests", "429", "500 ",
-              "502", "503", "504", "service unavailable", "bad gateway")
-_AUTH = ("401", "403", "unauthorized", "unauthenticated", "forbidden", "invalid_grant",
-         "invalid credentials", "could not find kaggle.json", "credentials",
-         "authenticate", "token")
-
-
 def _parse(ts: Any) -> datetime | None:
     if not isinstance(ts, str) or not ts:
         return None
@@ -49,19 +41,12 @@ def _parse(ts: Any) -> datetime | None:
         dt = datetime.fromisoformat(ts)
     except ValueError:
         return None
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
 def classify_probe(returncode: int, output: str) -> str:
     """'valid', 'invalid' (Kaggle rejected the sign-in) or 'unknown' (couldn't tell)."""
-    if returncode == 0:
-        return "valid"
-    lower = (output or "").lower()
-    if any(p in lower for p in _TRANSIENT):
-        return "unknown"
-    if any(p in lower for p in _AUTH):
-        return "invalid"
-    return "unknown"
+    return classify_auth_probe(returncode, output)
 
 
 class OpsWatchdog:
@@ -146,7 +131,7 @@ class OpsWatchdog:
         Probe every account that is due (all of them with `force`, or just
         `only`). Returns one result per probed account.
         """
-        now = now or datetime.now(timezone.utc)
+        now = now or datetime.now(UTC)
         every = self.settings()["auth_check_hours"]
         if not force and every <= 0:
             return []
@@ -217,7 +202,7 @@ class OpsWatchdog:
 
     def build_digest(self, now: datetime | None = None) -> dict[str, Any]:
         """Build a quota digest from per-account Kaggle readings, never fleet estimates."""
-        now = now or datetime.now(timezone.utc)
+        now = now or datetime.now(UTC)
         quota = quota_info(now)
         accounts = self.runner.account_manager.list_accounts()
 
@@ -368,7 +353,7 @@ class OpsWatchdog:
         return acc.status if acc else None
 
     def digest_due(self, now: datetime | None = None) -> bool:
-        now = now or datetime.now(timezone.utc)
+        now = now or datetime.now(UTC)
         hours = self.settings()["digest_hours_before_reset"]
         if hours <= 0:
             return False
@@ -380,7 +365,7 @@ class OpsWatchdog:
 
     def send_digest(self, now: datetime | None = None, force: bool = False) -> dict[str, Any]:
         """Send the digest if it is due (or `force`). Returns what happened."""
-        now = now or datetime.now(timezone.utc)
+        now = now or datetime.now(UTC)
         if not force and not self.digest_due(now):
             return {"sent": False, "reason": "not due"}
         notifier = self.runner.notifier
@@ -404,7 +389,7 @@ class OpsWatchdog:
 
     def tick(self, now: datetime | None = None) -> dict[str, Any]:
         """Called by the worker every tick. Does nothing until a check is due."""
-        now = now or datetime.now(timezone.utc)
+        now = now or datetime.now(UTC)
         out: dict[str, Any] = {"auth_checks": self.check_accounts(now)}
         if self.digest_due(now):
             out["digest"] = self.send_digest(now)
@@ -412,7 +397,7 @@ class OpsWatchdog:
 
     def status(self, now: datetime | None = None) -> dict[str, Any]:
         """Settings, last results and next due times. Safe for `--json` and `/api/*`."""
-        now = now or datetime.now(timezone.utc)
+        now = now or datetime.now(UTC)
         doc = self._load()
         settings = self.settings()
         every = settings["auth_check_hours"]

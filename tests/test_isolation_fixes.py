@@ -94,6 +94,72 @@ class TestOAuthIsolation(_Base):
         self.assertFalse(ok)
         self.assertIn("someone_else", msg)
 
+    def test_ambiguous_auth_failure_does_not_mark_account_invalid(self):
+        a = self.mgr.add_account("A", "alpha", "oauth_token", _oauth("alpha"))
+        with patch.object(
+            self.mgr, "run_kaggle",
+            return_value=MagicMock(
+                returncode=1, stdout="",
+                stderr=(
+                    "Authentication required to call the Kaggle API. "
+                    "Save the token to ~/.kaggle/access_token."
+                ),
+            ),
+        ):
+            ok, msg = self.mgr.test_account(a.id)
+        self.assertFalse(ok)
+        self.assertIn("status was left unchanged", msg)
+        self.assertEqual(self.mgr.get_account(a.id).status, "valid")
+
+    def test_test_account_marks_invalid_on_definitive_auth_rejection(self):
+        a = self.mgr.add_account("A", "alpha", "oauth_token", _oauth("alpha"))
+        with patch.object(
+            self.mgr, "run_kaggle",
+            return_value=MagicMock(
+                returncode=1, stdout="", stderr="401 Client Error: Unauthorized for url",
+            ),
+        ):
+            ok, msg = self.mgr.test_account(a.id)
+        self.assertFalse(ok)
+        self.assertIn("Authentication rejected by Kaggle", msg)
+        self.assertEqual(self.mgr.get_account(a.id).status, "invalid")
+
+    def test_test_account_keeps_status_on_probe_exception(self):
+        a = self.mgr.add_account("A", "alpha", "oauth_token", _oauth("alpha"))
+        with patch.object(self.mgr, "run_kaggle", side_effect=OSError("temporary process failure")):
+            ok, msg = self.mgr.test_account(a.id)
+        self.assertFalse(ok)
+        self.assertIn("status was left unchanged", msg)
+        self.assertEqual(self.mgr.get_account(a.id).status, "valid")
+
+    def test_successful_cli_command_restores_invalid_only_after_matching_identity(self):
+        a = self.mgr.add_account("A", "alpha", "oauth_token", _oauth("alpha"))
+        self.mgr.update_account(a.id, status="invalid")
+        with patch(
+            "subprocess.run",
+            side_effect=[
+                MagicMock(returncode=0, stdout="logs", stderr=""),
+                MagicMock(returncode=0, stdout="- username: alpha\n", stderr=""),
+            ],
+        ) as run:
+            proc = self.mgr.run_kaggle(a, ["kernels", "logs", "alpha/example"])
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(self.mgr.get_account(a.id).status, "valid")
+
+    def test_successful_cli_command_keeps_invalid_on_identity_mismatch(self):
+        a = self.mgr.add_account("A", "alpha", "oauth_token", _oauth("alpha"))
+        self.mgr.update_account(a.id, status="invalid")
+        with patch(
+            "subprocess.run",
+            side_effect=[
+                MagicMock(returncode=0, stdout="logs", stderr=""),
+                MagicMock(returncode=0, stdout="- username: another_user\n", stderr=""),
+            ],
+        ):
+            self.mgr.run_kaggle(a, ["kernels", "logs", "alpha/example"])
+        self.assertEqual(self.mgr.get_account(a.id).status, "invalid")
+
 
 class TestBrowserLogin(_Base):
     def _fake_login(self, username):

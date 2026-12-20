@@ -4,11 +4,37 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [0.7.0] - 2026-12-20
+
+### Added
+- Manifest-gated Long-Run queue mode with immutable source pinning, checkpoint-bundle and manifest validation, and an E10 reference template.
+- Exact-version queued-session restart orchestration with persisted state and explicit API/Dashboard confirmation; it requires a session controller that can resolve a verified `kernelSessionId`. The current MCP adapter does not support this and rejects cancellation safely.
+- Selected output-file and multi-file downloads with background task tracking (process-local; not recovered after service restart), byte progress, partial-result reporting, and destination-path protections.
+- Account-scoped MCP status/output routing, opt-in all-account MCP serving, guarded status fallback, and explicit rejection of unsafe session cancellation when Kaggle does not expose a verified session ID.
+- Separate Telegram group notification destination and private Control Center authorization, including the `/groupid` helper.
+- Tailscale Serve identity checks and optional user allowlisting for Dashboard/API access.
+
+### Changed
+- Keep the Kaggle owner/slug stable across distinct versions of the same notebook; independent run records bind to acknowledged Kaggle versions instead of generating fingerprint-suffixed kernel slugs.
+- Correlate external runs against the complete internal push-to-terminal lifecycle, defer ambiguous candidates, and obtain external hardware metadata through the matching account's MCP client.
+- Preserve last confirmed status observations across transient polling failures and retry uncertain observations with bounded backoff; status, logs, outputs, and capacity accounting remain version-aware.
+- Prefer fresh Kaggle quota snapshots for capacity and routing decisions; use estimates only as fallback/warning context, not as verified quota.
+- Keep missing or contradictory external accelerator metadata as `Unknown` rather than inferring CPU or confirmed GPU/TPU use.
+
+### Fixed
+- Enforce Kaggle CLI discovery page limits and avoid duplicate or premature external-run imports.
+- Release worker startup locks when thread creation, startup heartbeat, or queue recovery fails.
+- Reject unsafe output paths and symlinked destinations; constrain API downloads to the configured output root and fail download tasks cleanly when startup fails.
+- Prevent an older run/version from inheriting the latest run's status, logs, outputs, or accelerator reservation state.
+
+
 ## [0.6.0] - 2026-12-04
 
 ### Added
 - Jobs API pagination with bounded page sizes, offset navigation, status counts, account filtering and case-insensitive search across job identifiers and failure details.
-- Jobs Dashboard search, status tabs, result counts, configurable page size and previous/next navigation, while retaining version-aware and external-run action restrictions.
+- Jobs Dashboard account/status filters, auto-refresh and manual refresh. It requests up to 100 jobs per load; the REST API separately provides pagination, offset navigation, status counts and search.
 - Opt-in Kaggle MCP read-only transport with runtime request-envelope support,
   account-scoped status/output adapters and constrained ZIP downloads.
 - Version-pinned CLI output listing and single-ZIP download, plus REST monitor/output

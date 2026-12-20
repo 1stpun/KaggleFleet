@@ -5,7 +5,7 @@ import contextlib
 import io
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -20,8 +20,23 @@ class TestMCPServeCLI(unittest.TestCase):
     def test_mcp_account_is_opt_in(self):
         default_args = cli.build_parser().parse_args(["serve"])
         self.assertIsNone(default_args.mcp_account)
+        self.assertFalse(default_args.allow_unauthenticated_expose)
+        self.assertFalse(default_args.require_tailscale_identity)
+        self.assertIsNone(default_args.tailscale_user)
+        tailscale_args = cli.build_parser().parse_args([
+            "serve", "--require-tailscale-identity",
+            "--tailscale-user", "alice@example.com",
+        ])
+        self.assertTrue(tailscale_args.require_tailscale_identity)
+        self.assertEqual(tailscale_args.tailscale_user, ["alice@example.com"])
+        exposed_args = cli.build_parser().parse_args([
+            "serve", "--host", "0.0.0.0", "--allow-unauthenticated-expose"
+        ])
+        self.assertTrue(exposed_args.allow_unauthenticated_expose)
         enabled_args = cli.build_parser().parse_args(["serve", "--mcp-account", "alice"])
         self.assertEqual(enabled_args.mcp_account, "alice")
+        all_args = cli.build_parser().parse_args(["serve", "--mcp-account", "all"])
+        self.assertEqual(all_args.mcp_account, "all")
 
     def test_mcp_token_is_read_from_keyring(self):
         secret = "test-only-keyring-token"
@@ -54,7 +69,8 @@ class TestMCPServeCLI(unittest.TestCase):
         account_manager.get_account.return_value = account
         account_manager.list_accounts.return_value = [account, other]
         runner = SimpleNamespace(notebook_manager=object(), storage=object())
-        integration = object()
+        session_controller = object()
+        integration = SimpleNamespace(client=session_controller)
         backends = SimpleNamespace(output_adapter=object(), status_provider=object())
         args = SimpleNamespace(
             mcp_account="alice", host="127.0.0.1", port=8080, open=False,
@@ -84,8 +100,82 @@ class TestMCPServeCLI(unittest.TestCase):
         self.assertIs(kwargs["status_provider"], backends.status_provider)
         self.assertEqual(kwargs["skip_auto_download_account_ids"], ("account-alice",))
         self.assertEqual(kwargs["background_worker"], False)
+        self.assertFalse(kwargs["require_tailscale_identity"])
+        self.assertIsNone(kwargs["allowed_tailscale_users"])
         self.assertIs(kwargs["discover_external_runs"], True)
+        self.assertEqual(kwargs["session_controllers"], {"account-alice": session_controller})
         self.assertNotIn(secret, output.getvalue())
+        self.assertIn("@bob", output.getvalue())
+        self.assertIn("Unknown hardware", output.getvalue())
+
+    def test_all_mcp_accounts_discovers_only_existing_per_account_keyring_tokens(self):
+        accounts = [
+            SimpleNamespace(id="account-alice", username="alice"),
+            SimpleNamespace(id="account-bob", username="bob"),
+            SimpleNamespace(id="account-carol", username="carol"),
+        ]
+        account_manager = Mock()
+        account_manager.list_accounts.return_value = accounts
+        runner = SimpleNamespace(notebook_manager=object(), storage=object())
+        clients = {
+            "account-alice": object(),
+            "account-bob": object(),
+        }
+        integrations = {
+            account_id: SimpleNamespace(client=client)
+            for account_id, client in clients.items()
+        }
+        backends = SimpleNamespace(output_adapter=object(), status_provider=object())
+        args = SimpleNamespace(
+            mcp_account="all", host="127.0.0.1", port=8080, open=False,
+            notebooks_dir=None, outputs_dir=None, allow_host=None, no_worker=True,
+        )
+        tokens = {
+            "alice": "alice-secret",
+            "bob": "bob-secret",
+            "carol": "",
+        }
+        output = io.StringIO()
+
+        with (
+            patch("kaggle_fleet.cli._read_mcp_bearer_token", side_effect=tokens.get) as lookup,
+            patch(
+                "kaggle_fleet.mcp_integration.build_mcp_readonly_integration",
+                side_effect=lambda _runner, *, account_id, bearer_token: integrations[account_id],
+            ) as build,
+            patch(
+                "kaggle_fleet.mcp_integration.build_account_routed_backends",
+                return_value=backends,
+            ) as route,
+            patch("kaggle_fleet.server.http_server.run_server", return_value=0) as run_server,
+            contextlib.redirect_stdout(output),
+        ):
+            result = cli.cmd_serve(args, account_manager=account_manager, runner=runner)
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            [call.args[0] for call in lookup.call_args_list],
+            ["alice", "bob", "carol"],
+        )
+        self.assertEqual(build.call_count, 2)
+        route.assert_called_once_with(
+            runner,
+            mcp_integrations=integrations,
+            cli_account_ids=["account-carol"],
+        )
+        kwargs = run_server.call_args.kwargs
+        self.assertEqual(kwargs["session_controllers"], clients)
+        self.assertEqual(
+            kwargs["skip_auto_download_account_ids"],
+            ("account-alice", "account-bob"),
+        )
+        self.assertIn("@alice, @bob", output.getvalue())
+        self.assertIn("carol", output.getvalue())
+        self.assertIn("Unknown hardware", output.getvalue())
+        self.assertIn("not counted as confirmed GPU/TPU slots", output.getvalue())
+        self.assertIn("Preflight warns", output.getvalue())
+        self.assertNotIn("alice-secret", output.getvalue())
+        self.assertNotIn("bob-secret", output.getvalue())
 
 
 class TestMCPWorkerRouting(unittest.TestCase):
@@ -121,6 +211,106 @@ class TestMCPWorkerRouting(unittest.TestCase):
             runner.check_status.assert_not_called()
             self.assertEqual(summary["polled"], 1)
 
+    def test_worker_retries_unknown_only_through_version_safe_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Mock()
+            runner.storage = SimpleNamespace(base_dir=Path(directory))
+            job = SimpleNamespace(
+                id="job-unknown-acked",
+                status=JobStatus.UNKNOWN,
+                status_uncertain=True,
+                run_origin="kagglefleet",
+                submission_phase="acknowledged",
+                remote_version_source="push_ack",
+                remote_version_after="1",
+                status_poll_next_at=None,
+                started_at=None,
+                kernel_id="alice/demo",
+            )
+            runner.list_jobs.return_value = [job]
+
+            class VersionSafeProvider:
+                def __init__(self):
+                    self.checked = []
+
+                def supports_uncertain_retry(self, candidate):
+                    return (
+                        candidate.run_origin == "kagglefleet"
+                        and candidate.submission_phase == "acknowledged"
+                        and candidate.remote_version_source == "push_ack"
+                        and candidate.remote_version_after == "1"
+                    )
+
+                def check_status(self, job_id):
+                    self.checked.append(job_id)
+                    return SimpleNamespace(status=JobStatus.UNKNOWN)
+
+            provider = VersionSafeProvider()
+            worker = self._worker(runner, status_provider=provider)
+            summary = {"polled": 0, "finished": [], "errors": []}
+            worker._reconcile(summary)
+
+            self.assertEqual(provider.checked, ["job-unknown-acked"])
+            self.assertEqual(summary["polled"], 1)
+
+    def test_worker_does_not_retry_ambiguous_or_external_unknown_jobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Mock()
+            runner.storage = SimpleNamespace(base_dir=Path(directory))
+            ambiguous = SimpleNamespace(
+                id="job-ambiguous", status=JobStatus.UNKNOWN, status_uncertain=True,
+                run_origin="kagglefleet", submission_phase="submitting",
+                remote_version_source=None, remote_version_after=None,
+                status_poll_next_at=None, started_at=None, kernel_id="alice/demo",
+            )
+            external = SimpleNamespace(
+                id="job-external", status=JobStatus.UNKNOWN, status_uncertain=True,
+                run_origin="external", submission_phase=None,
+                remote_version_source="push_ack", remote_version_after="3",
+                status_poll_next_at=None, started_at=None, kernel_id="alice/other",
+            )
+            runner.list_jobs.return_value = [ambiguous, external]
+
+            class Provider:
+                def __init__(self):
+                    self.checked = []
+
+                def supports_uncertain_retry(self, job):
+                    return job.run_origin == "kagglefleet" and job.remote_version_source == "push_ack"
+
+                def check_status(self, job_id):
+                    self.checked.append(job_id)
+                    raise AssertionError("Unsafe UNKNOWN job must not be polled")
+
+            provider = Provider()
+            worker = self._worker(runner, status_provider=provider)
+            summary = {"polled": 0, "finished": [], "errors": []}
+            worker._reconcile(summary)
+
+            self.assertEqual(provider.checked, [])
+            self.assertEqual(summary["polled"], 0)
+
+    def test_worker_respects_persisted_status_poll_backoff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Mock()
+            runner.storage = SimpleNamespace(base_dir=Path(directory))
+            active_job = SimpleNamespace(
+                id="job-queued-backoff", status=JobStatus.QUEUED,
+                status_uncertain=True,
+                status_poll_next_at="2099-01-01T00:00:00+00:00",
+                started_at="2026-12-01T00:00:00+00:00",
+                submission_phase="acknowledged", run_origin="kagglefleet",
+                kernel_id="alice/demo",
+            )
+            runner.list_jobs.return_value = [active_job]
+            provider = Mock()
+            worker = self._worker(runner, status_provider=provider)
+            summary = {"polled": 0, "finished": [], "errors": []}
+            worker._reconcile(summary)
+
+            provider.check_status.assert_not_called()
+            self.assertEqual(summary["polled"], 0)
+
     def test_worker_propagates_mcp_account_exclusions_to_queue(self):
         runner = Mock()
         runner.storage = SimpleNamespace(base_dir=Path("/tmp/kfleet-mcp-worker-test"))
@@ -135,7 +325,7 @@ class TestMCPWorkerRouting(unittest.TestCase):
             runner = Mock()
             runner.storage = SimpleNamespace(base_dir=Path(directory))
             runner.notifier = None
-            now = datetime.now(timezone.utc).isoformat()
+            now = datetime.now(UTC).isoformat()
             mcp_job = SimpleNamespace(
                 id="job-mcp", account_id="account-mcp", kernel_id="alice/demo",
                 status=JobStatus.COMPLETE, auto_download=True, output_dir=None,

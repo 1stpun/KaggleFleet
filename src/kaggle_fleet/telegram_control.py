@@ -1,9 +1,10 @@
-"""Read-only Telegram control center for a running KaggleFleet server.
+"""Read-only Telegram Control Center with a private-chat authorization boundary.
 
-The bot uses Telegram long polling (getUpdates) and the configured notification
-chat. Only the matching *private* chat/user may issue commands. It deliberately
-exposes read-only controls; submitting, stopping, deleting kernels, changing
-accounts, or changing credentials are not available from Telegram.
+The bot uses Telegram long polling (getUpdates). Only the matching private
+chat/user may access Control Center commands. Groups may use only the harmless
+`/groupid` helper to discover their own notification destination; all other
+group commands and data requests are ignored. The bot cannot submit, stop, or
+delete kernels, switch accounts, or change credentials.
 """
 
 from __future__ import annotations
@@ -17,8 +18,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from .models import JobStatus
 from .notifications import Notifier, redact
@@ -41,6 +43,7 @@ BOT_COMMANDS = [
     {"command": "logs", "description": "View logs: /logs JOB_ID"},
     {"command": "outputs", "description": "List outputs: /outputs JOB_ID"},
     {"command": "dashboard", "description": "Open the configured Dashboard URL"},
+    {"command": "groupid", "description": "Show this group's chat ID for notification setup"},
 ]
 
 
@@ -383,8 +386,36 @@ class TelegramControlBot:
             and sender_id == configured_chat_id
         )
 
+    def _handle_group_id_request(self, update: dict[str, Any]) -> bool:
+        """Reply to /groupid in a group without authorizing group control."""
+        message = update.get("message")
+        if not isinstance(message, dict):
+            return False
+        chat = message.get("chat")
+        if not isinstance(chat, dict) or chat.get("type") not in {"group", "supergroup"}:
+            return False
+        raw_text = str(message.get("text") or "").strip()
+        if not raw_text:
+            return False
+        command = raw_text.split(maxsplit=1)[0].split("@", 1)[0].casefold()
+        if command != "/groupid":
+            return False
+        chat_id = str(chat.get("id", "")).strip()
+        if not chat_id:
+            return False
+        self._send_message(
+            chat_id,
+            f"This group's Telegram chat ID is: {chat_id}\n\n"
+            "Use this ID only with `kfleet notify telegram-target --chat-id`. "
+            "The group is not authorized to access KaggleFleet Control Center; "
+            "private-chat authorization remains unchanged.",
+        )
+        return True
+
     def process_update(self, update: dict[str, Any]) -> bool:
-        """Process one Telegram update. Unauthorized updates are silently ignored."""
+        """Process one Telegram update; only private chat can use control features."""
+        if self._handle_group_id_request(update):
+            return True
         if not self._authorized(update):
             return False
         callback = update.get("callback_query")

@@ -128,7 +128,10 @@ def cmd_account_list(args: argparse.Namespace, mgr: AccountManager) -> int:
         print("Run `kfleet account login`, `kfleet account import` or `kfleet account add` to get started.")
         return 0
 
-    headers = ["Act", "Account ID", "Label", "Username", "Auth", "Status", "GPU h (week)", "Running", "Last Used"]
+    headers = [
+        "Act", "Account ID", "Label", "Username", "Auth", "Status",
+        "GPU h (week)", "Running", "GPU/TPU slots", "Unknown hw", "Last Used",
+    ]
     rows = []
     for acc in accounts:
         is_active = (acc.id == active_id)
@@ -144,6 +147,7 @@ def cmd_account_list(args: argparse.Namespace, mgr: AccountManager) -> int:
 
         last_used = acc.last_used_at[:16].replace("T", " ") if acc.last_used_at else "Never"
 
+        account_usage = usage.get(acc.id, empty_usage())
         rows.append([
             act_mark,
             acc.id,
@@ -151,8 +155,10 @@ def cmd_account_list(args: argparse.Namespace, mgr: AccountManager) -> int:
             acc.username,
             acc.auth_type,
             status_colored,
-            f"{usage.get(acc.id, empty_usage())['gpu_hours']:.1f}",
-            str(usage.get(acc.id, empty_usage())["active_jobs"]),
+            f"{account_usage['gpu_hours']:.1f}",
+            str(account_usage["active_jobs"]),
+            str(account_usage.get("active_accelerator_jobs", 0)),
+            str(account_usage.get("active_unknown_hardware_jobs", 0)),
             last_used,
         ])
 
@@ -880,7 +886,8 @@ def cmd_queue_add(args: argparse.Namespace, runner: KaggleRunner) -> int:
                          on_failure=args.on_failure, priority=args.priority,
                          attach_outputs=args.attach_outputs or args.bridge,
                          bridge_outputs=args.bridge, max_runtime=args.max_runtime,
-                         max_chains=args.max_chains, chain_stop_file=args.stop_file)
+                         max_chains=args.max_chains, chain_stop_file=args.stop_file,
+                         long_run=args.long_run)
     except PreflightError as e:
         if args.json:
             emit({"success": False, "error": str(e), "preflight": e.checks})
@@ -926,7 +933,9 @@ def cmd_queue_list(args: argparse.Namespace, runner: KaggleRunner) -> int:
                 color = Style.DIM
             note = (f"{i.job_id} ({d['job_status']})" if i.job_id and i.state == "DISPATCHED"
                     else (i.last_error or ("after " + ", ".join(i.depends_on) if i.depends_on else "")))
-            rows.append([i.id, Path(d["notebook"] or "").name[:28],
+            notebook_label = ("Long-Run limit guard" if i.long_run_guard
+                              else Path(d["notebook"] or "").name[:28])
+            rows.append([i.id, notebook_label,
                          d["job_username"] or d["account"] or "active", str(i.priority),
                          f"{color}{i.state}{Style.RESET}", note[:70]])
         print(f"\n{Style.BOLD}KaggleFleet queue ({len(items)}):{Style.RESET}\n")
@@ -1257,6 +1266,8 @@ def cmd_notify(args: argparse.Namespace, storage: StorageEngine) -> int:
                 return fail(args, "", "Need a bot token and --chat-id (the token can also come from "
                                       "KAGGLE_FLEET_TELEGRAM_BOT_TOKEN or a hidden prompt).")
             notifier.configure_telegram(token, chat)
+        elif sub == "telegram-target":
+            notifier.configure_telegram_target(None if args.clear else args.chat_id)
         elif sub == "webhook":
             notifier.configure_webhook(args.url)
         elif sub == "command":
@@ -1290,8 +1301,15 @@ def cmd_notify(args: argparse.Namespace, storage: StorageEngine) -> int:
         print("Set one up with `kfleet notify telegram --chat-id ID`, `kfleet notify webhook URL` "
               "or `kfleet notify command CMD`.")
     for c in cfg["channels"]:
-        detail = {"telegram": f"chat {c.get('chat_id')} (token hidden, from {c.get('source')})",
-                  "webhook": c.get("url"), "command": c.get("run")}[c["type"]]
+        detail = {
+            "telegram": (
+                f"notify chat {c.get('notification_chat_id')}; "
+                f"private control chat {c.get('control_chat_id') or c.get('chat_id')} "
+                f"(token hidden, from {c.get('source')})"
+            ),
+            "webhook": c.get("url"),
+            "command": c.get("run"),
+        }[c["type"]]
         print(f"  {Style.BOLD}{c['type']:<9}{Style.RESET} {detail}")
     print(f"  {Style.BOLD}events{Style.RESET}    {', '.join(cfg['events'])} "
           f"{Style.DIM}(available: {', '.join(NOTIFICATION_EVENTS)}){Style.RESET}")
@@ -1509,66 +1527,167 @@ def _read_mcp_bearer_token(account_name: str) -> str:
 
 
 def cmd_serve(args: argparse.Namespace, account_manager=None, runner=None) -> int:
-    from .server.http_server import run_server
+    from .server.http_server import UnsafeDashboardBindError, run_server
 
     output_adapter = None
     status_provider = None
     skip_auto_download_account_ids: tuple[str, ...] = ()
+    session_controllers: dict[str, Any] = {}
     mcp_account_name = getattr(args, "mcp_account", None)
+
+    def warn_external_metadata_gap(account_names: list[str]) -> None:
+        names = [str(name).strip() for name in account_names if str(name).strip()]
+        if not names:
+            return
+        print(
+            "External-run accelerator metadata unavailable for CLI-only account(s): "
+            + ", ".join(f"@{name}" for name in names)
+            + "."
+        )
+        print(
+            "Active external runs with Unknown hardware are tracked separately, not counted "
+            "as confirmed GPU/TPU slots or quota hours. Preflight warns because Kaggle may "
+            "still count them if they use an accelerator; verify these runs in Kaggle or "
+            "connect per-account MCP metadata."
+        )
+        print(
+            "To enable per-account metadata, run `kf mcp-login` for these accounts "
+            "and start `kfleet serve --mcp-account all`."
+        )
 
     if mcp_account_name:
         if account_manager is None or runner is None:
             return fail(args, "MCP setup unavailable", "The CLI account manager or runner was not initialized.")
 
-        account = account_manager.get_account(str(mcp_account_name))
-        if account is None:
-            return fail(args, "MCP account not found", f"No configured Kaggle account matches '{mcp_account_name}'.")
-
-        bearer_token = _read_mcp_bearer_token(str(mcp_account_name))
-
-        # Preserve interactive use from a terminal, but never prompt a service.
-        if not bearer_token and sys.stdin.isatty():
-            try:
-                bearer_token = getpass.getpass(
-                    "Kaggle MCP bearer token (input hidden): "
-                ).strip()
-            except (EOFError, KeyboardInterrupt):
-                print("\\nMCP setup cancelled.", file=sys.stderr)
-                return 130
-
-        if not bearer_token:
-            return fail(
-                args,
-                "MCP credential unavailable",
-                "No MCP token was found in GNOME Keyring. Run `kf mcp-login`.",
-            )
-
         try:
             from .mcp_integration import build_account_routed_backends, build_mcp_readonly_integration
 
-            integration = build_mcp_readonly_integration(
-                runner,
-                account_id=account.id,
-                bearer_token=bearer_token,
-            )
-            cli_account_ids = [
-                item.id for item in account_manager.list_accounts() if item.id != account.id
-            ]
-            backends = build_account_routed_backends(
-                runner,
-                mcp_integrations={account.id: integration},
-                cli_account_ids=cli_account_ids,
-            )
+            if str(mcp_account_name).strip().casefold() == "all":
+                accounts = list(account_manager.list_accounts())
+                if not accounts:
+                    return fail(args, "MCP account not found", "No Kaggle accounts are configured.")
+
+                mcp_integrations = {}
+                missing_tokens = []
+                for account in accounts:
+                    # `all` is non-interactive: inspect only per-username entries
+                    # already present in GNOME Keyring. Never prompt a service
+                    # and never print or persist a bearer token.
+                    token = _read_mcp_bearer_token(account.username)
+                    if not token:
+                        missing_tokens.append(account.username)
+                        continue
+                    try:
+                        integration = build_mcp_readonly_integration(
+                            runner, account_id=account.id, bearer_token=token,
+                        )
+                    except Exception as exc:
+                        # A broken account connection must not prevent other
+                        # independently credentialed accounts from being served.
+                        missing_tokens.append(f"{account.username} ({type(exc).__name__})")
+                        continue
+                    mcp_integrations[account.id] = integration
+                    session_controllers[account.id] = integration.client
+
+                if not mcp_integrations:
+                    return fail(
+                        args,
+                        "MCP credential unavailable",
+                        "No per-account Kaggle MCP connection could be initialized. "
+                        "Check GNOME Keyring tokens and run `kf mcp-login` for accounts "
+                        "that need exact-version restart.",
+                    )
+                cli_account_ids = [
+                    item.id for item in accounts if item.id not in mcp_integrations
+                ]
+                backends = build_account_routed_backends(
+                    runner,
+                    mcp_integrations=mcp_integrations,
+                    cli_account_ids=cli_account_ids,
+                )
+                enabled_names = [
+                    account.username for account in accounts if account.id in mcp_integrations
+                ]
+                skip_auto_download_account_ids = tuple(mcp_integrations)
+                print(
+                    "Kaggle MCP enabled for: "
+                    + ", ".join(f"@{name}" for name in enabled_names)
+                    + " (version-guarded status/output; session cancellation disabled: "
+                    + "no verified kernelSessionId is available)."
+                )
+                if missing_tokens:
+                    print(
+                        "MCP restart unavailable for accounts without an initialized connection: "
+                        + ", ".join(missing_tokens)
+                    )
+                    warn_external_metadata_gap(missing_tokens)
+            else:
+                account = account_manager.get_account(str(mcp_account_name))
+                if account is None:
+                    return fail(args, "MCP account not found", f"No configured Kaggle account matches '{mcp_account_name}'.")
+
+                bearer_token = _read_mcp_bearer_token(str(mcp_account_name))
+
+                # Preserve interactive use from a terminal, but never prompt a service.
+                if not bearer_token and sys.stdin.isatty():
+                    try:
+                        bearer_token = getpass.getpass(
+                            "Kaggle MCP bearer token (input hidden): "
+                        ).strip()
+                    except (EOFError, KeyboardInterrupt):
+                        print("\nMCP setup cancelled.", file=sys.stderr)
+                        return 130
+
+                if not bearer_token:
+                    return fail(
+                        args,
+                        "MCP credential unavailable",
+                        "No MCP token was found in GNOME Keyring. Run `kf mcp-login`.",
+                    )
+
+                integration = build_mcp_readonly_integration(
+                    runner,
+                    account_id=account.id,
+                    bearer_token=bearer_token,
+                )
+                session_controllers[account.id] = integration.client
+                cli_account_ids = [
+                    item.id for item in account_manager.list_accounts() if item.id != account.id
+                ]
+                backends = build_account_routed_backends(
+                    runner,
+                    mcp_integrations={account.id: integration},
+                    cli_account_ids=cli_account_ids,
+                )
+                skip_auto_download_account_ids = (account.id,)
+                print(
+                    f"Kaggle MCP enabled for @{account.username} "
+                    "(version-guarded status/output; session cancellation disabled: "
+                    "no verified kernelSessionId is available)."
+                )
+                print("The token is held in memory only. Choose a ZIP in the Dashboard for this account;")
+                print("automatic CLI output downloads are skipped for it. Run submission remains CLI-based.")
+                warn_external_metadata_gap([
+                    item.username for item in account_manager.list_accounts()
+                    if item.id in cli_account_ids
+                ])
         except Exception as exc:
             # Avoid printing exception text that could contain credential-bearing URLs.
-            return fail(args, "Could not initialize read-only Kaggle MCP", type(exc).__name__)
+            return fail(args, "Could not initialize Kaggle MCP", type(exc).__name__)
 
         output_adapter = backends.output_adapter
         status_provider = backends.status_provider
-        skip_auto_download_account_ids = (account.id,)
-        print(f"Read-only Kaggle MCP enabled for @{account.username}.")
-        print("The token is held in memory only. Choose a ZIP in the Dashboard for this account;")
-        print("automatic CLI output downloads are skipped for it. Run submission remains CLI-based.")
+
+    elif account_manager is not None:
+        # External discovery still operates with CLI-only accounts. Make its
+        # conservative Unknown-hardware reservation behavior explicit rather
+        # than allowing a CPU/GPU false-positive to appear unexplained.
+        try:
+            warn_external_metadata_gap([
+                item.username for item in account_manager.list_accounts()
+            ])
+        except Exception:
+            pass
 
     host = args.host or "127.0.0.1"
     port = 8080 if args.port is None else args.port
@@ -1591,7 +1710,17 @@ def cmd_serve(args: argparse.Namespace, account_manager=None, runner=None) -> in
             status_provider=status_provider,
             skip_auto_download_account_ids=skip_auto_download_account_ids,
             discover_external_runs=True,
+            session_controllers=session_controllers,
+            allow_unauthenticated_expose=bool(
+                getattr(args, "allow_unauthenticated_expose", False)
+            ),
+            require_tailscale_identity=bool(
+                getattr(args, "require_tailscale_identity", False)
+            ),
+            allowed_tailscale_users=getattr(args, "tailscale_user", None),
         )
+    except UnsafeDashboardBindError as exc:
+        return fail(args, "Unsafe Dashboard bind rejected", str(exc))
     except OSError as e:
         hint = " Is another server using it? Try --port." if e.errno in (48, 98, 10048) else ""
         return fail(args, f"Could not listen on {host}:{port}", f"{e.strerror or e}.{hint}")
@@ -1921,6 +2050,9 @@ def _build_subcommands(subparsers: Any) -> None:
     p_q_add.add_argument("--bridge", action="store_true",
                          help="Like --attach-outputs, but the run may use another account: outputs "
                               "from other accounts are uploaded as a private dataset of that account")
+    p_q_add.add_argument("--long-run", action="store_true",
+                         help="Enable checkpoint-manifest-gated Long-Run segments. Requires "
+                              "--max-chains >= 2, automatic output downloads, and no --max-runtime.")
     p_q_ls = _add(q_sub, "list", help="Show pending items (--all for finished ones too)")
     p_q_ls.add_argument("--all", action="store_true", help="Include dispatched, failed and cancelled items")
     p_q_cancel = _add(q_sub, "cancel", help="Cancel a pending item")
@@ -1982,15 +2114,30 @@ def _build_subcommands(subparsers: Any) -> None:
     p_srv = _add(subparsers, "serve", help="Launch Modern Web UI Dashboard")
     p_srv.add_argument(
         "--mcp-account", metavar="ACCOUNT",
-        help="Opt in to read-only Kaggle MCP for this account (hidden token prompt; run submission stays CLI-based)",
+        help="Enable Kaggle MCP metadata/status/output for this account, or use all to discover per-account tokens in GNOME Keyring",
     )
     p_srv.add_argument("--host", default="127.0.0.1", help="Host interface (default: 127.0.0.1)")
     p_srv.add_argument("--port", type=int, default=8080, help="HTTP port (default: 8080)")
     p_srv.add_argument("--open", action="store_true", help="Open browser on start")
     p_srv.add_argument("--allow-host", action="append", metavar="HOST",
-                       help="Extra hostname accepted by API Host checks (repeatable; "
-                            "required for non-loopback access on wildcard binds). "
-                            "Does not add authentication.")
+                       help="Extra hostname accepted by API Host checks (repeatable). "
+                            "This is not authentication.")
+    p_srv.add_argument(
+        "--allow-unauthenticated-expose", action="store_true",
+        help="Explicitly allow a non-loopback bind even though the Dashboard has no "
+             "built-in authentication; use only behind independent private-network "
+             "access controls (not for public exposure).",
+    )
+    p_srv.add_argument(
+        "--require-tailscale-identity", action="store_true",
+        help="Require Tailscale Serve's Tailscale-User-Login header for all Dashboard "
+             "and API requests; requires a loopback bind.",
+    )
+    p_srv.add_argument(
+        "--tailscale-user", action="append", metavar="LOGIN",
+        help="Allow only this Tailscale login (repeatable); automatically enables "
+             "--require-tailscale-identity. Example: user@example.com.",
+    )
     p_srv.add_argument("--no-worker", action="store_true",
                        help="Do not run the background worker inside the server")
 
@@ -2005,6 +2152,14 @@ def _build_subcommands(subparsers: Any) -> None:
     p_ntf_tg.add_argument("--chat-id", help="Chat id (or $KAGGLE_FLEET_TELEGRAM_CHAT_ID)")
     p_ntf_tg.add_argument("--bot-token", help="Bot token; prefer $KAGGLE_FLEET_TELEGRAM_BOT_TOKEN or "
                                               "the hidden prompt so it stays out of shell history")
+    p_ntf_tgt = _add(
+        ntf_sub, "telegram-target",
+        help="Set the Telegram notification destination; private control chat stays unchanged",
+    )
+    tg_target_group = p_ntf_tgt.add_mutually_exclusive_group(required=True)
+    tg_target_group.add_argument("--chat-id", help="Group or channel chat id for outgoing notifications")
+    tg_target_group.add_argument("--clear", action="store_true",
+                                 help="Send notifications to the existing private chat again")
     p_ntf_wh = _add(ntf_sub, "webhook", help="POST events as JSON (works with Slack and Discord)")
     p_ntf_wh.add_argument("url", help="Webhook URL")
     p_ntf_cmd = _add(ntf_sub, "command", help="Run a local shell command for each event")

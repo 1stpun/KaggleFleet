@@ -16,7 +16,7 @@ The agent must follow these rules throughout setup:
 4. **Do not expose secrets.** Never ask the member to paste Kaggle API keys, OAuth refresh tokens, Telegram bot tokens, MCP bearer tokens, account JSON files or Tailscale auth keys into chat. Do not print credential files, process environments wholesale, or secret-bearing logs.
 5. **Let the account owner authenticate.** Prefer `kfleet account login` in the member's interactive terminal so the member completes Kaggle's browser sign-in. If a browser flow is unavailable, use the documented `--no-browser` flow. The agent must not impersonate the member.
 6. **Do not write secrets into Git or unit files.** Use KaggleFleet's credential handling and hidden prompts. For optional MCP, preserve only an existing approved keyring-based setup; do not invent a token provisioning procedure or put a bearer token in `ExecStart`.
-7. **Do not expose the Dashboard publicly.** Keep the default bind at `127.0.0.1`. Do not use `0.0.0.0`, public port forwarding, reverse-proxy publication, or Tailscale Funnel without a separate security approval. `--allow-host` is not authentication.
+7. **Do not expose the Dashboard publicly.** Keep the default bind at `127.0.0.1`. The server now refuses non-loopback binds unless `--allow-unauthenticated-expose` is explicitly supplied; that flag is only for an independently access-controlled private network and is not a login mechanism. For Tailscale remote access, proxy the loopback service with Tailscale Serve. Do not use public port forwarding or Tailscale Funnel. `--allow-host` is not authentication.
 8. **Do not run two workers against one state directory.** `kfleet serve` starts an embedded worker by default. Do not also start `kfleet worker` unless the server is explicitly run with `--no-worker` and the separate worker plan is approved.
 9. **Do not restart a live service blindly.** Inspect jobs and queue first. Ask the operator before restarting an existing server or changing its unit.
 10. **Report evidence, not assumptions.** Distinguish installation success, account authentication success, local Dashboard success, Telegram success and remote-phone success. Never claim a step was verified without its check output.
@@ -85,7 +85,7 @@ sudo apt update
 sudo apt install -y git python3 python3-venv python3-pip python3-dev build-essential xdg-utils ca-certificates
 ```
 
-The package declares Python `>=3.9`; Python 3.11+ is recommended. Do not install Python dependencies into system Python with `sudo pip`.
+The package requires Python `>=3.11` and Kaggle CLI `>=2.2.5` for exact-version status, logs and output operations. Do not install Python dependencies into system Python with `sudo pip`.
 
 ### Clone only when no authorized clone exists
 
@@ -321,15 +321,16 @@ Proceed only if the member asks to open the Dashboard from a phone or another ne
 
 5. Set `KAGGLE_FLEET_DASHBOARD_URL` in the service environment to the exact HTTPS Serve URL.
 6. Add the exact DNS hostname to the KaggleFleet `serve` command with `--allow-host HOSTNAME`. This is necessary because the API Host-header check rejects unapproved reverse-proxy hostnames.
-7. For an existing unit, create a new systemd drop-in only after backing up and inspecting all current unit/drop-in settings. When overriding `ExecStart`, reset and re-declare the **entire** original command, preserving existing MCP and worker arguments. Do not replace the command with a generic sample if it previously used `--mcp-account`.
-8. Run `systemctl --user daemon-reload`, inspect the effective `ExecStart`, check active/queued jobs and queue state, obtain approval, then restart once.
-9. Verify the API with the exact Host header and test from the phone using cellular data with Tailscale connected:
+7. For an additional identity gate, add `--require-tailscale-identity`. To restrict access to the member's own Tailscale login, prefer `--tailscale-user LOGIN` (repeatable); this automatically enables the identity gate. Tailscale Serve injects `Tailscale-User-Login` for user traffic and strips client-supplied copies. Tagged-device requests do not include user identity headers and will be denied in this mode. KaggleFleet rejects identity mode on a non-loopback backend, so keep `--host 127.0.0.1`. Tailnet grants/ACLs remain important; without a `--tailscale-user` allowlist, any Tailnet identity allowed by the network policy can access the Dashboard.
+8. For an existing unit, create a new systemd drop-in only after backing up and inspecting all current unit/drop-in settings. When overriding `ExecStart`, reset and re-declare the **entire** original command, preserving existing MCP and worker arguments. Do not replace the command with a generic sample if it previously used `--mcp-account`.
+9. Run `systemctl --user daemon-reload`, inspect the effective `ExecStart`, check active/queued jobs and queue state, obtain approval, then restart once.
+10. Verify the API with the exact Host header and test from the phone using cellular data with Tailscale connected:
 
    ```bash
-   curl -sS -i -H 'Host: HOSTNAME' http://127.0.0.1:8080/api/status
+   curl -sS -i -H 'Host: HOSTNAME' -H 'Tailscale-User-Login: LOGIN' http://127.0.0.1:8080/api/status
    ```
 
-The API should return HTTP 200. Verify the phone can load the Dashboard and Telegram `/dashboard` returns the HTTPS URL. A successful Host-header curl does not prove the entire mobile UI works; test both.
+When identity mode is enabled, replace `LOGIN` with an allowlisted Tailscale login and include the identity header only for a local diagnostic; the real remote test must use Tailscale Serve so Serve supplies the trusted header. The API should return HTTP 200. Verify the phone can load the Dashboard and Telegram `/dashboard` returns the HTTPS URL. A successful Host-header curl does not prove the entire mobile UI works; test both.
 
 Tailscale Serve is Tailnet-only. Do not use Funnel or expose port 8080 publicly as a workaround. The server must remain powered on and online for the local proxy to work.
 

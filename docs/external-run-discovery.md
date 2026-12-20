@@ -1,6 +1,6 @@
 # External Kaggle Run Discovery and Offline Recovery
 
-**Updated:** 2026-12-03
+**Updated:** 2026-12-20
 **Implementation:** `src/kaggle_fleet/external_runs.py`, `worker.py`, `kaggle_runner.py`, `storage.py`
 
 ## 1. Purpose
@@ -19,14 +19,14 @@ The discovery worker queries each account through that account's own `AccountMan
 - Default interval: 120 seconds.
 - Runs from `kfleet serve` when the embedded worker is enabled, and from `kfleet worker`.
 - Uses Kaggle's owned-kernel listing sorted by run date in CSV mode.
-- Page size is at most 200; the updated scanner follows pages up to a defensive 1000-page ceiling.
+- Page size is at most 100; the updated scanner follows pages up to a defensive 1000-page ceiling.
 - A repeated page fingerprint is treated as a pagination error instead of looping indefinitely.
 - Only rows whose kernel owner matches the linked account's username are considered.
 
 Illustrative CLI query shape:
 
 ```bash
-kaggle kernels list --mine --page 1 --page-size 200 --sort-by dateRun --csv
+kaggle kernels list --mine --page 1 --page-size 100 --sort-by dateRun --csv
 ```
 
 The implementation increments `--page` while rows continue to fill the page. Kaggle's list endpoint reports each kernel's latest run, not an immutable list of every execution event.
@@ -39,7 +39,7 @@ Private runtime checkpoint:
 ~/.kaggle_fleet/external_discovery.json
 ```
 
-The per-account map stores the last observed run timestamp for each kernel reference. The offline-sync update also stores:
+The per-account map stores the last observed run timestamp for each kernel reference. Candidate runs that may belong to an active Fleet submission are held separately in `pending_internal_runs` until the internal job reaches a terminal state; they are not imported or checkpointed prematurely. The offline-sync update also stores:
 
 ```text
 _last_successful_scan_at
@@ -75,6 +75,10 @@ The external importer creates a stable job ID derived from the account ID, kerne
 - External runs do not emit `PUSHED`, because KaggleFleet did not perform the push.
 - The worker reconciles external jobs even before `started_at` is known.
 - Imported jobs are visible through the existing `/api/runs` endpoint and Dashboard run history.
+- When an account-scoped read-only MCP client is available, the importer reads `enable_gpu`, `enable_tpu` and `machine_shape` from that account's canonical notebook metadata. Before using those fields, it also requires the metadata `last_run_time` to match the CLI discovery row (within two seconds for timestamp precision). A stale metadata response, a missing timestamp or an owner/slug mismatch leaves the accelerator as `Unknown`; discovery does not infer CPU/GPU from the notebook title.
+- `kfleet serve --mcp-account USERNAME` provides this metadata client only for the selected account. `kfleet serve --mcp-account all` attempts to initialize separate MCP clients for every configured account with an existing per-account token in GNOME Keyring. Accounts without a working MCP token remain CLI-only and their external accelerator metadata remains `Unknown`.
+- On startup, the CLI prints which accounts lack MCP metadata access. Run `kf mcp-login` for those accounts and use `kfleet serve --mcp-account all` to initialize account-scoped connections. Tokens are read from GNOME Keyring; they are not printed or placed in the service command line.
+- An active external `Unknown` run is tracked in `active_unknown_hardware_jobs`, separately from confirmed GPU/TPU sessions. It is not added to `active_accelerator_jobs` and is not counted as GPU/TPU quota hours unless accelerator use was positively identified. GPU/TPU preflight emits `accelerator_hardware_unknown` as a warning instead of hard-blocking solely on unknown records; auto-routing prefers accounts with fewer unknown-hardware runs. This avoids false `account_busy` errors when a CLI-only account is running CPU notebooks. It also means an unknown run could in fact use an accelerator and Kaggle may reject a new run at submission time. Verify those runs in Kaggle or connect per-account MCP metadata before relying on available capacity. Never rewrite `Unknown` as CPU without authoritative metadata.
 
 ## 6. Notification delivery recovery
 
@@ -105,9 +109,9 @@ External jobs do not have a KaggleFleet push acknowledgement and therefore use t
 ## 8. Limits and interpretation
 
 1. Kaggle exposes the latest run timestamp per kernel, not a complete run-event history. Multiple external launches of the same kernel between two scans may collapse to the latest one.
-2. The listing scanner is bounded to 1000 pages of up to 200 rows per page. This is a defensive ceiling, not unlimited history coverage.
+2. The listing scanner is bounded to 1000 pages of up to 100 rows per page. This is a defensive ceiling, not unlimited history coverage.
 3. First-install bootstrap intentionally imports only recent history; the 12-hour window applies to first-seen legacy history, not to the post-watermark catch-up path.
-4. The internal/external origin-correlation window is a five-minute heuristic. Close independent launches of the same kernel can be ambiguous.
+4. Kaggle's owned-kernel listing reports the latest run timestamp but does not identify the launcher or provide an immutable execution ID. Fleet correlation therefore uses the complete push-to-terminal-observation interval, not only a five-minute comparison against push/submit/start timestamps. If a candidate timestamp falls after an internal push while that job is still active, discovery defers it and retries after the job reaches a terminal state. A later timestamp beyond the internal job's terminal boundary is imported as a new external execution, including a rerun of the same Kaggle version. Exact attribution is still impossible when independent and internal executions overlap before Fleet can observe a terminal boundary.
 5. External run history remains visible after supersession, but latest-run-only logs and outputs are refused for the old record.
 6. Offline recovery depends on Kaggle still exposing the kernel in its owned-kernel listing and the latest timestamp/status being queryable after the host returns.
 
@@ -123,3 +127,33 @@ External jobs do not have a KaggleFleet push acknowledgement and therefore use t
 | `git diff --check` | Passed |
 
 The 605-test full suite was run before the later Telegram polling-diagnostics and send-retry patches. Those later changes were covered by separate Telegram-focused test runs (25 passed and 60 passed respectively); the full suite was not rerun after those last Telegram-only changes in this record.
+
+## 10. E11 lifecycle and accelerator correction candidate (2026-12-08)
+
+The 2026-12-08 candidate extends correlation from a narrow five-minute point match
+across the full internal push-to-terminal-observation interval. If Kaggle reports a
+possible start while the corresponding Fleet job is still active, the timestamp is
+stored in `pending_internal_runs` and retried after the job reaches a terminal state.
+This avoids importing a delayed internal start as external while preserving later
+same-version Kaggle.com reruns after the internal completion boundary.
+
+External hardware fields are populated from `get_notebook_info` through the
+account-scoped MCP client already constructed for that Fleet account. The metadata
+call is made only when importing a new external record. Missing or mismatched
+metadata leaves the accelerator as `Unknown`.
+
+Validation in the isolated copy of the uploaded source archive:
+
+| Check | Result |
+|---|---:|
+| All non-browser test modules | **727 passed, 35 subtests passed** |
+| Browser E2E | Not run in this review environment; Playwright loopback access is restricted |
+| Python `compileall` | Passed |
+| Dashboard JavaScript syntax (`node --check`) | Passed |
+| Patch apply-check and application to a pristine copy | Passed |
+| Ruff | Not run; Ruff is not installed in this review environment |
+
+The uploaded source archive does not contain `.git` metadata. The patch was
+validated by applying it to a pristine copy of the same archive; the user's local
+worktree still needs `git apply --check`, `ruff check src tests`, and Browser E2E
+validation before deployment or release.

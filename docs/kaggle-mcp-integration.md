@@ -28,17 +28,21 @@ Examples:
 # get_notebook_info
 {"request": {
     "userName": "owner",
-    "kernelSlug": "notebook-slug",
-    "versionLabel": "",
-    "hasVersionLabel": False
+    "kernelSlug": "notebook-slug"
 }}
 
-# status
+# status (preferred captured runtime schema; version checked before and after)
 {"request": {
     "userName": "owner",
     "kernelSlug": "notebook-slug",
     "versionLabel": "v7",
     "hasVersionLabel": True
+}}
+
+# fallback if the published schema rejects the optional version selector
+{"request": {
+    "userName": "owner",
+    "kernelSlug": "notebook-slug"
 }}
 
 # paginated output list
@@ -68,11 +72,15 @@ For notebook identity, the adapter validates `metadata.ref` as exactly `owner/sl
 
 ## 3. Version semantics and limitations
 
-- `get_notebook_session_status` is guarded by `get_notebook_info` before and after the status call. The request sends `versionLabel="vN"`, but the user-captured runtime behavior still requires the current-version guard. A mismatch raises a version error; unknown future status values become `UNKNOWN`.
-- `list_notebook_session_output` paginates with `pageSize`/`pageToken`, sends `versionLabel="vN"`, validates filenames and repeated tokens, and checks the notebook version before and after listing. The listing is **not advertised as historical-version-pinned** unless Kaggle provides a stronger runtime guarantee.
+- `get_notebook_session_status` first uses the user's captured runtime request with `versionLabel="vN"`. If that call is rejected, it rechecks the current version and retries using the published owner/slug-only shape. Both paths check `get_notebook_info.current_version_number` before and after. A mismatch raises a version error; unknown future status values become `UNKNOWN`.
+- `list_notebook_session_output` paginates with `pageSize`/`pageToken`, includes the version selector from the captured runtime schema, validates filenames and repeated tokens, and checks the notebook version before and after listing. The listing is **not advertised as historical-version-pinned** unless Kaggle provides a stronger runtime guarantee.
 - `download_notebook_output` receives the exact `versionNumber` and safe relative `filePath`.
-- Output is ZIP-only. The downloader never extracts an archive or fetches an individual checkpoint.
+- The adapter downloads one explicitly selected regular output file at a time. Checkpoint extensions (`.pt`, `.pth`, `.ckpt`, `.bin`) are rejected. ZIP files are validated but never extracted.
 - Historical non-`push_ack` version metadata is never used for MCP status; the prior value is migrated to `output_version_selected` and the run-version identity is cleared.
+- Status observations are stored with provenance and the exact acknowledged version. A temporary status lookup failure preserves a known same-version state as stale/uncertain instead of replacing it with `UNKNOWN`; version-safe internal jobs retry with persisted exponential backoff. Ambiguous submissions and external runs are not auto-retried.
+- During an exact-version queued-session restart, KaggleFleet can also accept a `QUEUED` observation from the Kaggle CLI only after MCP notebook identity/version checks before and after the CLI request. This `kaggle_cli_guarded` observation restores visibility but does not clear `cancel_unconfirmed`, acknowledge cancellation, or queue a replacement. MCP retry backoff is preserved independently.
+- A manual `Verify status` observation is bound to the job's push-acknowledged version and persisted as an operator attestation. Subsequent transient MCP failures retain that observation; a later successful version-safe MCP poll replaces its provenance.
+- The guarded `QUEUED` observation above is not a cancellation acknowledgement. Restart requires a session controller that explicitly supports exact-session cancellation and resolves a verified `kernelSessionId`. The current MCP adapter sets `supports_exact_session_cancellation = False` and refuses cancellation because a numeric notebook version is not a session ID. Queued-session restart is therefore unavailable for MCP-backed accounts with this adapter.
 
 ## 4. Account isolation and dependency injection
 
@@ -145,7 +153,7 @@ The new tests use fake MCP responses and a local fake HTTP server only:
 - `tests/test_kaggle_mcp.py`: runtime request shape, `metadata.ref` identity, version drift, status mapping, pagination, path validation and redirect redaction.
 - `tests/test_mcp_output.py`: exact version arguments, redirect host validation, no auth forwarding, size/length checks, ZIP integrity, no-overwrite and account isolation.
 - `tests/test_mcp_integration.py`: account-scoped stack construction and token redaction.
-- `tests/test_m22_monitor_outputs.py`: MCP monitor provenance, account routing, ZIP-only output manager and version-qualified CLI output calls.
+- `tests/test_m22_monitor_outputs.py`: MCP monitor provenance, account routing, selected-file output manager and version-qualified CLI output calls.
 - `tests/test_experiment_api.py`: dispatcher injection, monitor route, output listing/download route and bulk API deprecation.
 
 These are local tests, not a live Kaggle end-to-end test. There is no Kaggle submission or write operation in the test suite.
@@ -167,7 +175,7 @@ first authenticated MCP tool request; startup alone does not validate the token.
 Restart the server to discard it.
 
 For internal runs started by KaggleFleet on that account, the Dashboard uses MCP for
-version-safe monitoring, output listing, and downloading one explicitly selected ZIP. The
+version-safe monitoring, output listing, and downloading one explicitly selected regular output file. Checkpoint files are excluded and ZIP archives are never extracted. The
 embedded worker does not use the Kaggle CLI bulk-output download path for this account. Other
 configured accounts continue to use the Kaggle CLI. Notebook submission and queued-run dispatch
 remain CLI-based; MCP does not submit, save, stop, or delete notebooks.

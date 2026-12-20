@@ -11,8 +11,9 @@ import threading
 import unittest
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from kaggle_fleet.account_manager import AccountManager
@@ -103,7 +104,11 @@ class FakeAdapter:
                            "max_runtime": max_runtime})
         job = self.runner.get_job(job_id)
         job.status = JobStatus.RUNNING
-        job.started_at = utc_now_iso()
+        job.submitted_at = utc_now_iso()
+        job.started_at = job.submitted_at
+        job.submission_phase = "acknowledged"
+        job.remote_version_after = str(len(self.calls))
+        job.remote_version_source = "push_ack"
         self.runner.save_job(job)
         return job
 
@@ -220,9 +225,9 @@ class TestController(_Base):
         self.assertEqual(job.account_id, self.account.id)
         self.assertTrue(job.auto_routed)
 
-    def test_prefilled_default_title_still_generates_distinct_config_variants(self):
+    def test_prefilled_default_title_reuses_kernel_for_config_versions(self):
         # The browser pre-fills Kernel title with the notebook filename stem.
-        # Sending that unchanged title must not disable config fingerprinting.
+        # Different configurations must create versions on the same Kaggle kernel.
         default_title = self.nb_path.stem
         first = self.controller.prepare(
             self.entry.notebook_id,
@@ -240,14 +245,17 @@ class TestController(_Base):
             params={"seed": 43},
         )
         self.assertTrue(second["ok"], second)
-        self.assertNotEqual(
+        self.assertEqual(
             first["preflight"]["kernel_id"],
             second["preflight"]["kernel_id"],
         )
         second_job = self.controller.confirm(
             second["confirmation_id"], token=second["token"]
         )
-        self.assertNotEqual(first_job.kernel_slug, second_job.kernel_slug)
+        self.assertEqual(first_job.kernel_slug, second_job.kernel_slug)
+        self.assertEqual(first_job.kernel_id, second_job.kernel_id)
+        self.assertNotEqual(first_job.id, second_job.id)
+        self.assertNotEqual(first_job.remote_version_after, second_job.remote_version_after)
         self.assertNotEqual(first_job.download_dir, second_job.download_dir)
 
         duplicate = self.controller.prepare(
@@ -256,11 +264,29 @@ class TestController(_Base):
             params={"seed": 43},
         )
         self.assertFalse(duplicate["ok"], duplicate)
-        active = next(
+        capacity = next(
             check for check in duplicate["preflight"]["checks"]
-            if check["name"] == "active_run"
+            if check["name"] == "runner_account_busy"
         )
-        self.assertEqual(active["status"], "fail")
+        self.assertEqual(capacity["status"], "fail")
+
+    def test_same_notebook_same_configuration_creates_a_new_version_on_same_slug(self):
+        first = self.controller.prepare(self.entry.notebook_id, params={"seed": 2026})
+        self.assertTrue(first["ok"], first)
+        first_job = self.controller.confirm(first["confirmation_id"], token=first["token"])
+
+        second = self.controller.prepare(self.entry.notebook_id, params={"seed": 2026})
+        self.assertTrue(second["ok"], second)
+        second_job = self.controller.confirm(second["confirmation_id"], token=second["token"])
+
+        self.assertEqual(first_job.kernel_id, second_job.kernel_id)
+        self.assertEqual(first_job.kernel_slug, second_job.kernel_slug)
+        self.assertNotEqual(first_job.id, second_job.id)
+        self.assertEqual(first_job.remote_version_after, "1")
+        self.assertEqual(second_job.remote_version_after, "2")
+        self.assertEqual(first_job.kernel_id, second_job.kernel_id)
+        self.assertNotEqual(first_job.download_dir, second_job.download_dir)
+        self.assertEqual(len(self.adapter.calls), 2)
 
     def test_long_default_title_variant_slug_stays_within_kaggle_limit(self):
         title = "E2.1_baseline_fedavg_cifar100_200rounds"
@@ -312,7 +338,7 @@ class TestController(_Base):
         self.assertEqual(metadata["title"], custom_title)
         self.assertEqual(metadata["id"], "alice/run-s44")
 
-    def test_same_notebook_allows_different_seed_variants_with_distinct_kernel_and_output_dirs(self):
+    def test_same_notebook_allows_parallel_config_versions_on_same_kernel(self):
         first = self.controller.prepare(self.entry.notebook_id, params={"seed": 42})
         self.assertTrue(first["ok"], first)
         first_job = self.controller.confirm(first["confirmation_id"], token=first["token"])
@@ -322,24 +348,24 @@ class TestController(_Base):
         self.assertTrue(second["ok"], second)
         first_kernel = first["preflight"]["kernel_id"]
         second_kernel = second["preflight"]["kernel_id"]
-        self.assertNotEqual(first_kernel, second_kernel)
+        self.assertEqual(first_kernel, second_kernel)
 
         second_job = self.controller.confirm(second["confirmation_id"], token=second["token"])
         self.assertEqual(second_job.status, JobStatus.RUNNING)
-        self.assertNotEqual(first_job.kernel_id, second_job.kernel_id)
-        self.assertNotEqual(first_job.kernel_slug, second_job.kernel_slug)
+        self.assertEqual(first_job.kernel_id, second_job.kernel_id)
+        self.assertEqual(first_job.kernel_slug, second_job.kernel_slug)
         self.assertNotEqual(first_job.download_dir, second_job.download_dir)
         self.assertEqual(len(self.adapter.calls), 2)
 
         duplicate = self.controller.prepare(self.entry.notebook_id, params={"seed": 43})
         self.assertFalse(duplicate["ok"], duplicate)
-        active = next(
+        capacity = next(
             check for check in duplicate["preflight"]["checks"]
-            if check["name"] == "active_run"
+            if check["name"] == "runner_account_busy"
         )
-        self.assertEqual(active["status"], "fail")
+        self.assertEqual(capacity["status"], "fail")
 
-    def test_same_notebook_source_edit_generates_a_distinct_parallel_run_target(self):
+    def test_same_notebook_source_edit_creates_new_version_on_same_kernel(self):
         first = self.controller.prepare(self.entry.notebook_id)
         self.assertTrue(first["ok"], first)
         first_job = self.controller.confirm(first["confirmation_id"], token=first["token"])
@@ -351,7 +377,7 @@ class TestController(_Base):
 
         second = self.controller.prepare(self.entry.notebook_id)
         self.assertTrue(second["ok"], second)
-        self.assertNotEqual(
+        self.assertEqual(
             first["preflight"]["kernel_id"],
             second["preflight"]["kernel_id"],
         )
@@ -533,6 +559,31 @@ class TestController(_Base):
         self.controller = SaveAndRunAllController(
             storage=self.storage, runner=self.runner, registry=self.registry,
             source_manager=self.sources, preflight=self.preflight, adapter=self.adapter)
+
+    def test_account_capacity_block_is_a_definite_non_submission(self):
+        class CapacityBlockedAdapter:
+            name = "capacity-blocked-test"
+
+            def submit(inner_self, job_id, accelerator, max_runtime):
+                job = self.runner.get_job(job_id)
+                job.status = JobStatus.ERROR
+                job.completed_at = utc_now_iso()
+                job.submission_phase = "blocked_account_capacity"
+                job.error_message = "The account has no free accelerator session."
+                self.runner.save_job(job)
+                return job
+
+        self.controller.adapter = CapacityBlockedAdapter()
+        payload = self.controller.prepare(self.entry.notebook_id)
+        job = self.controller.confirm(
+            payload["confirmation_id"], token=payload["token"]
+        )
+
+        self.assertEqual(job.status, JobStatus.ERROR)
+        self.assertEqual(job.submission_phase, "blocked_account_capacity")
+        record = self.controller.get(payload["confirmation_id"])
+        self.assertEqual(record["status"], "failed")
+        self.assertFalse(record.get("outcome_uncertain", False))
 
     def test_prepare_then_confirm_runs_once_and_records_trace(self):
         payload = self.controller.prepare(self.entry.notebook_id, max_runtime=7200)
@@ -892,6 +943,176 @@ class TestController(_Base):
         self.assertEqual(record["status"], "consumed")
         self.assertTrue(record["outcome_uncertain"])
 
+    def _create_acknowledged_unknown_after_poll_failure(self):
+        payload = self.controller.prepare(self.entry.notebook_id)
+        job = self.controller.confirm(
+            payload["confirmation_id"], token=payload["token"]
+        )
+        job.submission_phase = "acknowledged"
+        job.status = JobStatus.UNKNOWN
+        job.status_uncertain = True
+        job.restart_state = "cancel_unconfirmed"
+        job.restart_error = "Kaggle still reports QUEUED after cancellation request."
+        job.error_message = "simulated version-safe status polling failure"
+        self.runner.save_job(job)
+        confirmation = self.controller.get(payload["confirmation_id"])
+        self.assertEqual(confirmation["status"], "consumed")
+        self.assertFalse(confirmation["outcome_uncertain"])
+        return payload, job
+
+    def test_reconcile_acknowledged_status_preserves_push_ack_and_reservation(self):
+        payload, job = self._create_acknowledged_unknown_after_poll_failure()
+        confirmation_id = payload["confirmation_id"]
+        acknowledged_version = job.remote_version_after
+
+        resolved = self.controller.reconcile_acknowledged_status(
+            confirmation_id,
+            acknowledgement="I_VERIFIED_THIS_EXACT_KERNEL_VERSION_ON_KAGGLE",
+            remote_version_id=acknowledged_version,
+            observed_status=JobStatus.QUEUED,
+            note="Checked this exact notebook version in Kaggle; session is queued.",
+        )
+
+        self.assertEqual(resolved.status, JobStatus.QUEUED)
+        self.assertFalse(resolved.status_uncertain)
+        self.assertEqual(resolved.remote_version_after, acknowledged_version)
+        self.assertEqual(resolved.remote_version_source, "push_ack")
+        self.assertEqual(resolved.submission_phase, "acknowledged")
+        self.assertEqual(resolved.restart_state, "cancel_unconfirmed")
+        self.assertEqual(resolved.status_observed_source, "operator")
+        self.assertEqual(resolved.status_observed_version, acknowledged_version)
+        self.assertIsNotNone(resolved.status_observed_at)
+        self.assertEqual(resolved.status_poll_failures, 0)
+        self.assertIsNone(resolved.status_poll_next_at)
+
+        confirmation = self.controller.get(confirmation_id)
+        self.assertEqual(confirmation["status"], "consumed")
+        self.assertFalse(confirmation["outcome_uncertain"])
+        self.assertEqual(confirmation["last_observed_status"], JobStatus.QUEUED)
+        self.assertEqual(len(confirmation["status_reconciliation_history"]), 1)
+
+    def test_reconcile_acknowledged_status_allows_a_different_active_pinned_version(self):
+        payload, older_job = self._create_acknowledged_unknown_after_poll_failure()
+        older_version = older_job.remote_version_after
+        newer_version = str(int(older_version) + 1)
+        self.runner.save_job(JobRecord(
+            id="job_newer_version_active",
+            account_id=older_job.account_id,
+            username=older_job.username,
+            kernel_slug=older_job.kernel_slug,
+            kernel_id=older_job.kernel_id,
+            title="same kernel, newer version",
+            notebook_path=older_job.notebook_path,
+            staging_path="",
+            notebook_id=older_job.notebook_id,
+            status=JobStatus.RUNNING,
+            submission_phase="acknowledged",
+            remote_version_after=newer_version,
+            remote_version_source="push_ack",
+            enable_gpu=True,
+            accelerator="NvidiaTeslaT4",
+            started_at=utc_now_iso(),
+        ))
+
+        resolved = self.controller.reconcile_acknowledged_status(
+            payload["confirmation_id"],
+            acknowledgement="I_VERIFIED_THIS_EXACT_KERNEL_VERSION_ON_KAGGLE",
+            remote_version_id=older_version,
+            observed_status=JobStatus.COMPLETE,
+            note="Checked the exact older version; Kaggle marks that version complete.",
+        )
+
+        self.assertEqual(resolved.status, JobStatus.COMPLETE)
+        usage = self.runner.gpu_usage_by_account()[older_job.account_id]
+        self.assertEqual(usage["active_accelerator_jobs"], 1)
+        self.assertEqual(self.runner.get_job("job_newer_version_active").status, JobStatus.RUNNING)
+
+    def test_reconcile_acknowledged_status_can_refresh_a_stale_same_version_observation(self):
+        payload, job = self._create_acknowledged_unknown_after_poll_failure()
+        version = job.remote_version_after
+        first = self.controller.reconcile_acknowledged_status(
+            payload["confirmation_id"],
+            acknowledgement="I_VERIFIED_THIS_EXACT_KERNEL_VERSION_ON_KAGGLE",
+            remote_version_id=version,
+            observed_status=JobStatus.QUEUED,
+            note="Checked exact version one and observed the queued session.",
+        )
+        first.status_uncertain = True
+        first.status_poll_error = "The last automatic status refresh failed."
+        first.status_poll_failures = 1
+        first.status_poll_next_at = "2099-01-01T00:00:00+00:00"
+        self.runner.save_job(first)
+
+        refreshed = self.controller.reconcile_acknowledged_status(
+            payload["confirmation_id"],
+            acknowledgement="I_VERIFIED_THIS_EXACT_KERNEL_VERSION_ON_KAGGLE",
+            remote_version_id=version,
+            observed_status=JobStatus.QUEUED,
+            note="Rechecked the same exact Kaggle version and it remains queued.",
+        )
+
+        self.assertEqual(refreshed.status, JobStatus.QUEUED)
+        self.assertFalse(refreshed.status_uncertain)
+        self.assertEqual(refreshed.status_observed_source, "operator")
+        self.assertEqual(refreshed.status_observed_version, version)
+        self.assertIsNone(refreshed.status_poll_error)
+        self.assertEqual(refreshed.status_poll_failures, 0)
+        self.assertIsNone(refreshed.status_poll_next_at)
+
+    def test_reconcile_acknowledged_status_can_refresh_stale_guarded_cli_observation(self):
+        payload, job = self._create_acknowledged_unknown_after_poll_failure()
+        version = job.remote_version_after
+        job.status = JobStatus.QUEUED
+        job.status_uncertain = True
+        job.status_observed_source = "kaggle_cli_guarded"
+        job.status_observed_version = version
+        job.status_observed_at = "2026-12-06T12:00:00+00:00"
+        self.runner.save_job(job)
+
+        refreshed = self.controller.reconcile_acknowledged_status(
+            payload["confirmation_id"],
+            acknowledgement="I_VERIFIED_THIS_EXACT_KERNEL_VERSION_ON_KAGGLE",
+            remote_version_id=version,
+            observed_status=JobStatus.QUEUED,
+            note="Rechecked the exact version and confirmed its queued state.",
+        )
+
+        self.assertEqual(refreshed.status, JobStatus.QUEUED)
+        self.assertFalse(refreshed.status_uncertain)
+        self.assertEqual(refreshed.status_observed_source, "operator")
+        self.assertEqual(refreshed.status_observed_version, version)
+        self.assertEqual(refreshed.restart_state, "cancel_unconfirmed")
+
+    def test_reconcile_acknowledged_status_refuses_ambiguous_submission(self):
+        payload, job = self._create_ambiguous_submission()
+        with self.assertRaisesRegex(
+            ControllerError, "push outcome was already acknowledged"
+        ):
+            self.controller.reconcile_acknowledged_status(
+                payload["confirmation_id"],
+                acknowledgement="I_VERIFIED_THIS_EXACT_KERNEL_VERSION_ON_KAGGLE",
+                remote_version_id="1",
+                observed_status=JobStatus.QUEUED,
+                note="Checked the Kaggle kernel page and saw a queued version.",
+            )
+        saved = self.runner.get_job(job.id)
+        self.assertEqual(saved.status, JobStatus.UNKNOWN)
+        self.assertTrue(saved.status_uncertain)
+
+    def test_reconcile_acknowledged_status_rejects_version_change(self):
+        payload, job = self._create_acknowledged_unknown_after_poll_failure()
+        with self.assertRaisesRegex(ControllerError, "same push-acknowledged"):
+            self.controller.reconcile_acknowledged_status(
+                payload["confirmation_id"],
+                acknowledgement="I_VERIFIED_THIS_EXACT_KERNEL_VERSION_ON_KAGGLE",
+                remote_version_id=str(int(job.remote_version_after) + 1),
+                observed_status=JobStatus.QUEUED,
+                note="Checked a different version in the Kaggle notebook UI.",
+            )
+        unchanged = self.runner.get_job(job.id)
+        self.assertEqual(unchanged.status, JobStatus.UNKNOWN)
+        self.assertTrue(unchanged.status_uncertain)
+
     def _create_ambiguous_submission(self):
         payload = self.controller.prepare(self.entry.notebook_id)
 
@@ -915,7 +1136,7 @@ class TestController(_Base):
         self.assertTrue(job.status_uncertain)
         return payload, job
 
-    def test_reconcile_submitted_attaches_exact_version_and_allows_status_progression(self):
+    def test_reconcile_submitted_attaches_exact_version_and_allows_status_logs_outputs(self):
         payload, job = self._create_ambiguous_submission()
         confirmation_id = payload["confirmation_id"]
 
@@ -944,18 +1165,40 @@ class TestController(_Base):
         self.assertEqual(len(record["manual_reconciliation_history"]), 1)
         self.assertEqual(self.controller.recovery_required(), [])
 
-        # Current CLI status is scoped to latest kernel version, not the exact
-        # attested version. It must not overwrite the operator-observed state.
-        with patch.object(self.accounts, "run_kaggle") as run_kaggle:
-            refreshed = self.runner.check_status(job.id)
-        run_kaggle.assert_not_called()
-        self.assertEqual(refreshed.status, JobStatus.RUNNING)
+        # The CLI supports exact-version selectors for status, logs and output.
+        # The operator attestation must remain attached to this same version.
+        calls = []
 
-        self.assertIn("pinned version", self.runner.get_logs(job.id).lower())
-        with self.assertRaisesRegex(ValueError, "pinned version"):
-            self.runner.download_outputs(job.id)
+        def run_kaggle(_account, args, timeout=60):
+            calls.append(list(args))
+            if args[:2] == ["kernels", "status"]:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=f'{args[2]} has status "KernelWorkerStatus.RUNNING"',
+                    stderr="",
+                )
+            if args[:2] == ["kernels", "logs"]:
+                return SimpleNamespace(returncode=0, stdout='[{"time":120.0}]', stderr="")
+            if args[:2] == ["kernels", "output"]:
+                return SimpleNamespace(returncode=0, stdout="Downloaded", stderr="")
+            raise AssertionError(f"unexpected Kaggle CLI call: {args!r}")
+
+        with patch.object(self.accounts, "run_kaggle", side_effect=run_kaggle):
+            refreshed = self.runner.check_status(job.id)
+        self.assertEqual(refreshed.status, JobStatus.RUNNING)
+        self.assertEqual(
+            calls,
+            [["kernels", "status", f"{job.kernel_id}/987654321"]],
+        )
         with self.assertRaisesRegex(ValueError, "exact Kaggle version"):
             self.runner.stop_job(job.id)
+
+        with patch.object(self.accounts, "run_kaggle", side_effect=run_kaggle):
+            logs = self.runner.get_logs(job.id)
+        self.assertIn('"time":120.0', logs)
+        self.assertEqual(
+            calls[-1], ["kernels", "logs", f"{job.kernel_id}/987654321"]
+        )
 
         completed = self.controller.reconcile_submitted(
             confirmation_id,
@@ -969,6 +1212,14 @@ class TestController(_Base):
         history = self.controller.get(confirmation_id)["manual_reconciliation_history"]
         self.assertEqual(len(history), 2)
         self.assertEqual(history[-1]["observed_status"], JobStatus.COMPLETE)
+
+        with patch.object(self.accounts, "run_kaggle", side_effect=run_kaggle):
+            output_dir = self.runner.download_outputs(job.id)
+        self.assertTrue(Path(output_dir).is_dir())
+        self.assertEqual(
+            calls[-1],
+            ["kernels", "output", f"{job.kernel_id}/987654321", "-p", output_dir, "-o"],
+        )
 
     def test_reconcile_submitted_rejects_bad_attestation_and_version_replacement(self):
         payload, _ = self._create_ambiguous_submission()
@@ -1056,6 +1307,41 @@ class TestController(_Base):
             "consumed",
         )
         self.assertEqual(self.runner.get_job(job.id).status, JobStatus.UNKNOWN)
+
+    def test_reconcile_submitted_allows_a_different_active_pinned_version(self):
+        payload, uncertain_job = self._create_ambiguous_submission()
+        newer_version = "555777"
+        self.runner.save_job(JobRecord(
+            id="job_newer_version_active",
+            account_id=uncertain_job.account_id,
+            username=uncertain_job.username,
+            kernel_slug=uncertain_job.kernel_slug,
+            kernel_id=uncertain_job.kernel_id,
+            title="same kernel, acknowledged newer version",
+            notebook_path=uncertain_job.notebook_path,
+            staging_path="",
+            notebook_id=uncertain_job.notebook_id,
+            status=JobStatus.RUNNING,
+            submission_phase="acknowledged",
+            remote_version_after=newer_version,
+            remote_version_source="push_ack",
+            enable_gpu=True,
+            accelerator="NvidiaTeslaT4",
+            started_at=utc_now_iso(),
+        ))
+
+        resolved = self.controller.reconcile_submitted(
+            payload["confirmation_id"],
+            acknowledgement="I_VERIFIED_THIS_EXACT_KERNEL_VERSION_ON_KAGGLE",
+            remote_version_id="555776",
+            observed_status=JobStatus.COMPLETE,
+            note="Checked the exact earlier version in Kaggle; it is complete.",
+        )
+
+        self.assertEqual(resolved.status, JobStatus.COMPLETE)
+        self.assertEqual(resolved.remote_version_after, "555776")
+        usage = self.runner.gpu_usage_by_account()[uncertain_job.account_id]
+        self.assertEqual(usage["active_accelerator_jobs"], 1)
 
     def test_reconcile_submitted_refuses_orphan_without_local_job(self):
         payload = self._mark_confirmation_recovery_required()
@@ -1447,7 +1733,7 @@ class TestController(_Base):
     def test_expired_confirmation_is_refused(self):
         payload = self.controller.prepare(self.entry.notebook_id)
         record = self.controller.get(payload["confirmation_id"])
-        record["expires_at"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        record["expires_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
         self.controller._save(record)
         with self.assertRaises(ControllerError):
             self.controller.confirm(payload["confirmation_id"], token=payload["token"])

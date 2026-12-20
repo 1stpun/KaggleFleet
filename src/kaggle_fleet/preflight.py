@@ -1,11 +1,14 @@
 """
 Read-only preflight checks before a Save & Run All submission.
 
-This module performs no Kaggle call and no submission. It never calls
-`kernels push`, `save_notebook` or any MCP tool. It only reads local state,
-local notebook files and the local job history.
+This module never submits or mutates a Kaggle kernel. For a valid local
+notebook using automatic account routing, it may make read-only Kaggle quota
+queries through the account manager so candidate accounts can be ranked using
+fresh authoritative quota snapshots. Invalid or empty local notebooks do not
+trigger those queries. The remaining checks read local state, notebook files,
+and job history.
 
-Quota numbers are an estimate from jobs launched through KaggleFleet; Kaggle's
+Quota numbers estimated from Fleet job history are advisory only; Kaggle's
 quota page remains authoritative. A preflight check must never invent a quota
 value or treat an estimate as a hard limit.
 """
@@ -14,7 +17,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +31,7 @@ from .models import (
     RegisteredNotebook,
     SourceMode,
     SourceSnapshot,
+    has_acknowledged_kernel_version,
 )
 from .notebook_manager import NotebookManager
 from .registry import NotebookRegistry, RegistryError, parse_kaggle_notebook_url
@@ -41,6 +45,12 @@ _TERMINAL = (
     JobStatus.COMPLETE, JobStatus.DOWNLOADED, JobStatus.ERROR, JobStatus.CANCELLED,
 )
 _DATASET_REF = re.compile(r"^[^/\s]+/[^/\s]+$")
+
+
+def _has_nonempty_code_cell(cell: dict[str, Any]) -> bool:
+    source = cell.get("source", "")
+    text = "".join(source) if isinstance(source, list) else str(source or "")
+    return bool(text.strip())
 
 
 class PreflightError(ValueError):
@@ -127,7 +137,7 @@ class PreflightResult:
             "source": self.source.to_dict() if self.source else None,
             "existing_run_id": self.existing_run_id,
             "local_path": self.local_path,
-            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "checked_at": datetime.now(UTC).isoformat(),
         }
 
 
@@ -222,9 +232,32 @@ class PreflightChecker:
             isinstance(requested_account, str)
             and requested_account.strip().lower() in ("auto", "__auto__")
         )
+        # Auto-routing may refresh quota for every candidate account. Only do
+        # that after a local notebook has been inspected and has executable
+        # code; invalid/empty notebooks must fail locally without Kaggle calls.
+        allow_quota_refresh = False
+        if local_path:
+            try:
+                _, local_data = self.notebook_manager.inspect_notebook(local_path)
+                local_cells = local_data.get("cells") if isinstance(local_data, dict) else None
+                allow_quota_refresh = bool(
+                    isinstance(local_cells, list)
+                    and any(
+                        isinstance(cell, dict)
+                        and cell.get("cell_type") == "code"
+                        and _has_nonempty_code_cell(cell)
+                        for cell in local_cells
+                    )
+                )
+            except Exception:
+                allow_quota_refresh = False
         account_error = None
         try:
-            account = self._resolve_account(requested_account, requested_acc)
+            account = self._resolve_account(
+                requested_account,
+                requested_acc,
+                use_actual_quota=allow_quota_refresh,
+            )
         except ValueError as exc:
             account = None
             account_error = str(exc)
@@ -297,9 +330,13 @@ class PreflightChecker:
         self,
         ref: str | None,
         accelerator: str = "NvidiaTeslaT4",
+        *,
+        use_actual_quota: bool = True,
     ) -> Account | None:
         if ref and ref.strip().lower() in ("auto", "__auto__"):
-            return self.runner.select_best_account(accelerator)
+            return self.runner.select_best_account(
+                accelerator, use_actual_quota=use_actual_quota
+            )
         if ref:
             return self.account_manager.get_account(ref)
         return self.account_manager.get_active_account()
@@ -450,6 +487,12 @@ class PreflightChecker:
             return "unavailable"
 
         for job in jobs:
+            # A later acknowledged push on this exact account/kernel gives the
+            # older run a separate version identity. It remains in GPU
+            # capacity accounting until that exact version is observed terminal;
+            # this check only avoids a stale same-target fence.
+            if self.runner._superseded(job, jobs=jobs):
+                continue
             active = job.status in _ACTIVE or (
                 job.status_uncertain and job.status not in _TERMINAL
             )
@@ -471,8 +514,14 @@ class PreflightChecker:
                     and dict(job.params or {}) == dict(params or {})
                 )
             )
+            parallel_same_kernel = bool(
+                allow_parallel_variants
+                and same_notebook
+                and same_kernel
+                and has_acknowledged_kernel_version(job)
+            )
             if (
-                same_kernel
+                (same_kernel and not parallel_same_kernel)
                 or legacy_notebook_match
                 or same_legacy_configuration
                 or (same_notebook and not allow_parallel_variants)

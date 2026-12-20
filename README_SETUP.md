@@ -1,8 +1,8 @@
 # KaggleFleet — Setup Guide (Windows and Linux)
 
 **Audience:** KaggleFleet team members cloning this repository for the first time.
-**Recommended Python:** Python 3.11 or newer.
-**Minimum declared by the package:** Python 3.9.
+**Minimum Python:** Python 3.11.
+**Minimum Kaggle CLI:** 2.2.5.
 **Repository:** <https://github.com/totiendat5101103024/KaggleFleet>
 
 This guide covers a personal/member installation. It installs KaggleFleet into a project-local virtual environment, configures the member's own Kaggle account, and starts the local Dashboard and background worker.
@@ -13,16 +13,11 @@ This guide covers a personal/member installation. It installs KaggleFleet into a
 
 - Git access to this repository (for a private repository, the user must already have GitHub access).
 - An Internet connection.
-- Python 3.9+; Python 3.11+ is recommended. Ubuntu 24.04's system Python is suitable.
+- Python 3.11+ and Kaggle CLI 2.2.5+; Ubuntu 24.04's system Python is suitable.
 - A Kaggle account that the member is authorized to use.
 - A modern browser for Kaggle sign-in, or the CLI's `--no-browser` sign-in flow.
 
 A local NVIDIA GPU is **not required**. Notebook execution happens on Kaggle; this computer hosts the CLI, Dashboard, worker and local state.
-
-> **Notebook visibility:** notebooks submitted through KaggleFleet's Save & Run All
-> flow are configured as **Public**. Do not submit API keys, credentials, private
-> datasets, confidential code or other information that must remain private.
-
 
 ## 2. Windows setup (through WSL 2)
 
@@ -275,13 +270,27 @@ For a simple personal workstation, running `kfleet serve` in a terminal is suffi
 
 To open the Dashboard on a phone or another computer while using a different network, configure Tailscale on the server and client devices, then use **Tailscale Serve** (not Funnel) to proxy HTTPS to `http://127.0.0.1:8080`.
 
+Keep KaggleFleet itself bound to the default `127.0.0.1`; non-loopback binds are refused unless the operator explicitly opts into unauthenticated exposure. Tailscale Serve proxies the loopback service and does not require `--host 0.0.0.0`.
+
 The server must also:
 
 1. pass the exact Tailscale DNS hostname through `kfleet serve --allow-host HOSTNAME`;
 2. set `KAGGLE_FLEET_DASHBOARD_URL` to the corresponding HTTPS URL so Telegram can show a Dashboard button;
 3. keep the laptop/server powered on, online and running KaggleFleet.
 
-Follow the Tailscale-specific commands and systemd drop-in guidance in [`docs/telegram-control.md`](docs/telegram-control.md). Do not use Tailscale Funnel or expose port 8080 publicly as a shortcut. `--allow-host` is a Host-header allow-list, **not** user authentication.
+For an additional backend identity check, start KaggleFleet with `--require-tailscale-identity`. This requires the `Tailscale-User-Login` header that Tailscale Serve injects and applies to both the static Dashboard and every API request. To allow only a particular Tailnet login, use repeatable `--tailscale-user LOGIN` arguments instead; this also enables the identity check. The backend must remain bound to loopback. Requests made directly to `127.0.0.1` without the Serve identity header will be denied while this mode is enabled.
+
+Example:
+
+```bash
+kfleet serve --host 127.0.0.1 --port 8080 \
+  --allow-host HOSTNAME \
+  --tailscale-user user@example.com
+```
+
+Tailscale Serve injects identity headers for user traffic from the tailnet and removes client-supplied copies before adding its own. Tagged-device traffic does not receive user identity headers. Keep Tailnet access policies restrictive too; requiring an identity header alone permits any Tailnet user who can reach the Serve service unless a `--tailscale-user` allowlist is configured. Do not use Tailscale Funnel or expose port 8080 publicly. `--allow-host` is a Host-header allow-list, **not** user authentication.
+
+Follow the Tailscale-specific commands and systemd drop-in guidance in [`docs/telegram-control.md`](docs/telegram-control.md). When adding either identity option to an existing systemd unit, preserve the full existing `ExecStart` including MCP arguments.
 
 ## 9. Where data and configuration are stored
 
@@ -318,7 +327,12 @@ The default notebook and output paths are relative to the working directory (`./
 - [Telegram Control Center and private Dashboard access](docs/telegram-control.md)
 - [Kaggle MCP integration](docs/kaggle-mcp-integration.md)
 - [REST API](docs/rest-api.md)
+- [Windows/WSL installation](docs/INSTALL_WINDOWS.md)
+- [KaggleFleet Version Labels](docs/version-labels.md)
 
-## Windows setup
 
-[Windows setup (WSL 2)](docs/INSTALL_WINDOWS.md)
+## Runtime compatibility
+
+KaggleFleet requires Python 3.11+ and Kaggle CLI 2.2.5+ for reliable exact-version
+status, logs, file listings and output downloads. Older Kaggle CLI releases may accept
+a version-qualified kernel reference but silently operate on the latest version.

@@ -266,6 +266,20 @@ class Notifier:
         self._cfg["telegram"] = {"bot_token": bot_token.strip(), "chat_id": str(chat_id).strip()}
         self._save()
 
+    def configure_telegram_target(self, chat_id: str | None) -> None:
+        """Set or clear the outgoing destination without changing private control."""
+        if chat_id is None:
+            self._cfg.pop("telegram_notification_chat_id", None)
+        else:
+            target = str(chat_id).strip()
+            if not target:
+                raise ValueError("Telegram notification chat id must not be empty.")
+            tg = self._cfg.get("telegram") or {}
+            if not tg.get("bot_token") or not tg.get("chat_id"):
+                raise ValueError("Configure the Telegram bot and private control chat first.")
+            self._cfg["telegram_notification_chat_id"] = target
+        self._save()
+
     def configure_webhook(self, url: str) -> None:
         p = urlparse(url)
         if p.scheme not in ("http", "https") or not p.hostname:
@@ -295,6 +309,7 @@ class Notifier:
         del self._cfg[channel]
         if channel == "telegram":
             self._env_telegram = False
+            self._cfg.pop("telegram_notification_chat_id", None)
         self._save()
         return True
 
@@ -339,9 +354,19 @@ class Notifier:
         channels: list[dict[str, Any]] = []
         tg = self._cfg.get("telegram")
         if tg:
-            channels.append({"type": "telegram", "chat_id": tg.get("chat_id", ""),
-                             "bot_token": "****" if tg.get("bot_token") else "",
-                             "source": "env" if self._env_telegram else "file"})
+            control_chat_id = str(tg.get("chat_id", ""))
+            notification_chat_id = str(
+                self._cfg.get("telegram_notification_chat_id") or control_chat_id
+            )
+            channels.append({
+                "type": "telegram",
+                # Keep chat_id for backward compatibility; it remains private control.
+                "chat_id": control_chat_id,
+                "control_chat_id": control_chat_id,
+                "notification_chat_id": notification_chat_id,
+                "bot_token": "****" if tg.get("bot_token") else "",
+                "source": "env" if self._env_telegram else "file",
+            })
         wh = self._cfg.get("webhook")
         if wh:
             channels.append({"type": "webhook", "url": _mask_url(wh.get("url", ""))})
@@ -369,11 +394,16 @@ class Notifier:
         secrets = self._secrets()
         if force or event.event_type in self.enabled_events:
             tg = self._cfg.get("telegram") or {}
+            notification_chat_id = str(
+                self._cfg.get("telegram_notification_chat_id") or tg.get("chat_id") or ""
+            ).strip()
             if (
                 (only_channels is None or "telegram" in only_channels)
-                and tg.get("bot_token") and tg.get("chat_id")
+                and tg.get("bot_token") and notification_chat_id
             ):
-                results.append(self._send_telegram(event, tg["bot_token"], tg["chat_id"], secrets))
+                results.append(
+                    self._send_telegram(event, tg["bot_token"], notification_chat_id, secrets)
+                )
             wh = self._cfg.get("webhook") or {}
             if (only_channels is None or "webhook" in only_channels) and wh.get("url"):
                 results.append(self._send_webhook(event, wh["url"], secrets))

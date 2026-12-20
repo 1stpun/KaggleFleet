@@ -4,8 +4,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/totiendat5101103024/KaggleFleet/releases/latest"><img src="https://img.shields.io/github/v/release/totiendat5101103024/KaggleFleet?display_name=tag" alt="Latest GitHub release"></a>
-  <img src="https://img.shields.io/badge/Python-3.9%2B-blue" alt="Python 3.9 or newer">
+  <a href="https://pypi.org/project/kaggle-fleet/"><img src="https://img.shields.io/pypi/v/kaggle-fleet?color=6d5dfc" alt="PyPI version"></a>
+  <a href="https://pypi.org/project/kaggle-fleet/"><img src="https://img.shields.io/pypi/pyversions/kaggle-fleet" alt="Python versions"></a>
   <a href="https://github.com/totiendat5101103024/KaggleFleet/actions/workflows/ci.yml"><img src="https://github.com/totiendat5101103024/KaggleFleet/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/totiendat5101103024/KaggleFleet/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL-lightgrey" alt="Linux, macOS, WSL">
@@ -30,7 +30,7 @@
 </p>
 
 ```bash
-pipx install "git+https://github.com/totiendat5101103024/KaggleFleet.git"
+pipx install kaggle-fleet
 kfleet account login --label "Me"
 kfleet run push train.ipynb --watch      # runs on a Kaggle GPU, downloads outputs when done
 ```
@@ -44,8 +44,6 @@ copying notebooks around, and tracking who ran what. KaggleFleet does that part 
 - **Keep your notebooks local.** Edit in your own editor and git repo; KaggleFleet stages and pushes them as Kaggle kernels.
 - **One machine, many co-author accounts.** Each Kaggle account lives in its own credential sandbox, so runs can go to different accounts at the same time without leaking into each other.
 - **Push, watch, collect.** Pick an account and accelerator (T4, P100, TPU or CPU), push, follow status and logs, and download the outputs when the run finishes.
-- **Experiment-aware launches.** Use the Preflight review, inject run parameters, set a Kernel title and optional Version Label, and run distinct seed/configuration variants of the same notebook as separate Jobs.
-- **Version-aware notifications.** Telegram and Discord-compatible webhooks include the confirmed Kaggle version and optional KaggleFleet Version Label across the run lifecycle.
 - **A web panel for the team.** Accounts, approximate GPU hours used per account this week, live job status, logs, and one-click launches.
 - **Built for AI agents.** Every CLI command has `--json` output and meaningful exit codes, and [`AGENTS.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/AGENTS.md) documents the workflow for coding agents.
 - **No runtime dependencies** besides the official `kaggle` CLI. The tool itself is pure Python standard library.
@@ -58,8 +56,6 @@ copying notebooks around, and tracking who ran what. KaggleFleet does that part 
 > KaggleFleet is for **teams of real people**, each using **their own** Kaggle account with their consent
 > (for example co-authors on a paper). Kaggle's [Terms of Use](https://www.kaggle.com/terms) allow one account
 > per person. Do not create extra accounts to get more GPU quota. KaggleFleet is not affiliated with Kaggle or Google.
->
-> **Visibility:** notebooks pushed through Save & Run All are configured as **Public**. Never submit credentials, API keys, private datasets, confidential code or sensitive outputs.
 
 ---
 
@@ -85,20 +81,18 @@ copying notebooks around, and tracking who ran what. KaggleFleet does that part 
 
 ## Install
 
-You need Python 3.9 or newer on **Linux or macOS**. On Windows, use WSL. For Windows setup, see [Windows (WSL 2)](docs/INSTALL_WINDOWS.md).
+You need Python 3.11 or newer and Kaggle CLI 2.2.5 or newer on **Linux or macOS**. On Windows, use WSL. Follow the [Windows/WSL installation guide](docs/INSTALL_WINDOWS.md) for setup details.
 
 ```bash
-pipx install "git+https://github.com/totiendat5101103024/KaggleFleet.git"  # recommended: isolated, puts `kfleet` on your PATH
+pipx install kaggle-fleet          # recommended: isolated, puts `kfleet` on your PATH
 # or
-pip install "git+https://github.com/totiendat5101103024/KaggleFleet.git"
+pip install kaggle-fleet
 ```
 
-To pin a release, append `@v0.6.0` to the Git URL, for example `pipx install "git+https://github.com/totiendat5101103024/KaggleFleet.git@v0.6.0"`.
+To try the latest unreleased code: `pipx install git+https://github.com/totiendat5101103024/KaggleFleet.git`.
 
 This installs two commands, `kfleet` and its longer alias `kaggle-fleet`, and pulls in the official `kaggle` CLI.
-
-For the member installation walkthrough, see [README_SETUP.md](README_SETUP.md). For agent-assisted deployment, see [docs/AGENT_SERVER_SETUP.md](docs/AGENT_SERVER_SETUP.md). Version Label semantics are documented in [docs/version-labels.md](docs/version-labels.md).
-Browser sign-in (`kfleet account login`) requires Kaggle CLI 2.x. API-key accounts work with 1.7 and newer.
+Kaggle CLI 2.2.5 or newer is required so version-qualified status, logs and output requests target the requested version rather than silently falling back to latest.
 
 Check your setup:
 
@@ -327,28 +321,40 @@ kfleet run sweep 02_train.ipynb --grid lr=1e-4,3e-4 --grid seed=1,2 --account au
 Each combination is a separate run that uses quota, so grids larger than `--max-runs` (default 16) are
 refused.
 
-**Runs longer than 12 hours.** `--max-chains N` splits a run into up to N chunks on the same account and
-kernel slug. When chunk *k* completes, the worker pushes chunk *k+1* with chunk *k*'s output attached, so
-checkpoints saved to `/kaggle/working/` show up under `/kaggle/input/<slug>/`. The notebook receives
-`FLEET_CHAIN_INDEX`, `FLEET_MAX_CHAINS` and `FLEET_RESUME_DIR` (`None` in chunk 1):
+**Chained runs and manifest-gated Long-Run.** The existing `--max-chains N` option queues up to N
+notebook versions on the same account and slug. By itself, chaining does **not** understand a notebook's
+training state: it cannot discover arbitrary checkpoint variables or guarantee that training resumes.
+A notebook must implement its own checkpoint/load logic. The legacy `--stop-file` mechanism is separate
+and requires downloaded outputs.
 
-```python
-import os, time
-start = time.time()
-ckpt = os.path.join(FLEET_RESUME_DIR, "ckpt.pt") if FLEET_RESUME_DIR else None
-# ... load ckpt if present, then train; stop well before --max-runtime and save to /kaggle/working ...
-if finished:
-    open("/kaggle/working/DONE", "w").close()      # with --stop-file DONE, later chunks are skipped
-```
+For notebooks that implement the KaggleFleet Long-Run protocol, opt into manifest-gated chaining with
+`--long-run`. The first supported reference is the E10 CSDB CIFAR-10 template. It preserves E10's
+training cells and current research artifacts, adds a versioned manifest and a checksummed checkpoint
+bundle, and restores the previous segment before calling the existing `try_resume()` function.
+Fleet pins one immutable notebook source snapshot for the entire chain and validates the parent manifest,
+source hash, experiment/config identity, and every checkpoint bundle member before it pushes the next
+segment. A parent manifest marked `completed` stops the chain; only a valid `yielded` manifest allows
+another segment. Missing, stale, or mismatched output fails closed.
 
 ```bash
-kfleet queue add 02_train.ipynb --account bob --max-chains 3 --max-runtime 39600 --stop-file DONE
+kfleet queue add 02_train_longrun.ipynb --account alice --max-chains 3 --long-run
 ```
 
-A chunk that fails stops the chain. A kernel stopped by Kaggle's time limit may not keep its outputs, so
-make the notebook stop on its own and use `--max-runtime` only as a safety net. Anything queued with
-`--after` the chained run waits for its last chunk. `run push --max-chains` pushes chunk 1 right away and
-queues the rest.
+`--long-run` requires `--max-chains` of at least 2, automatic output downloads, and no `--max-runtime`
+(the latter is Kaggle's hard timeout and can kill a notebook before it saves its checkpoint). The current
+cooperative budget is 11 hours for CPU/GPU and 8 hours for TPU; the TPU value and the notebook's
+20-minute finalization reserve are conservative provisional settings that must be reviewed against a
+live Spike. Long-Run currently requires a CLI-backed account because the MCP output path does not
+assemble, extract, or validate the complete checkpoint bundle. The MCP adapter can retrieve
+selected regular files but does not extract ZIP archives. Use the supplied E10 template or explicitly port a
+notebook to the Long-Run manifest/checkpoint contract; arbitrary notebooks are not auto-detected.
+
+**Live Kaggle validation is still required before relying on Long-Run.** In particular, the same-slug
+self-reference used to expose the previous segment under `/kaggle/input/<slug>`, the exact mounted version,
+and multi-segment checkpoint carry-forward have not yet been verified on Kaggle. The implementation's
+offline tests validate Fleet's contract and fail-closed behavior, not Kaggle's platform behavior. See
+[`docs/LONG_RUN.md`](docs/LONG_RUN.md) for the protocol and current limitations, and the
+[E10 reference template](examples/long_run/E10_CSDB_CIFAR10_LongRun_Template.ipynb).
 
 **Local data.** `kfleet dataset sync ./data` uploads a folder as a private dataset
 (`<account>/kfleet-data`, or `--slug`), or adds a new version if it exists, then waits until Kaggle has
@@ -661,8 +667,8 @@ Bug reports, feature ideas and pull requests are welcome. Please read
 [`CONTRIBUTING.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/CONTRIBUTING.md) first, and report
 security issues privately as described in [`SECURITY.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/SECURITY.md).
 
-Releases and installable wheel/source archives are listed on the [GitHub releases page](https://github.com/totiendat5101103024/KaggleFleet/releases).
-This independent repository currently publishes GitHub Releases, not PyPI. Maintainers: see
+Releases are listed on the [GitHub releases page](https://github.com/totiendat5101103024/KaggleFleet/releases) and
+[PyPI](https://pypi.org/project/kaggle-fleet/). Maintainers: see
 [`docs/RELEASING.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/docs/RELEASING.md).
 
 ## License

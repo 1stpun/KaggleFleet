@@ -6,7 +6,9 @@ import multiprocessing
 import os
 import subprocess
 import stat
+import threading
 from pathlib import Path
+from queue import Queue
 from unittest.mock import MagicMock
 
 import pytest
@@ -20,6 +22,8 @@ from kaggle_fleet.models import (
     RunOutputRecord,
     SourceMode,
     SourceSnapshot,
+    has_acknowledged_kernel_version,
+    utc_now_iso,
 )
 from kaggle_fleet.storage import StorageEngine
 import hashlib
@@ -334,6 +338,122 @@ def _build_runner(tmp_path):
     return storage, runner, notebook
 
 
+def test_usage_counts_uncertain_and_push_invoked_sessions(tmp_path):
+    _, runner, notebook = _build_runner(tmp_path)
+
+    # This one is only staged locally: it has not acquired a Kaggle session.
+    pending = runner.submit_job(
+        RunOptions(notebook=str(notebook), title="pending-run", slug="pending-run")
+    )
+
+    unknown = runner.submit_job(
+        RunOptions(notebook=str(notebook), title="unknown-run", slug="unknown-run")
+    )
+    unknown.status = JobStatus.UNKNOWN
+    unknown.status_uncertain = True
+    runner.save_job(unknown)
+
+    staging = runner.submit_job(
+        RunOptions(notebook=str(notebook), title="staging-run", slug="staging-run")
+    )
+    staging.status = JobStatus.STAGING
+    staging.submission_phase = "push_invoked"
+    staging.push_invoked_at = utc_now_iso()
+    runner.save_job(staging)
+
+    usage = runner.gpu_usage_by_account()[unknown.account_id]
+    assert usage["active_accelerator_jobs"] == 2
+    assert usage["active_jobs"] == 3
+    assert pending.submitted_at is None
+    assert pending.push_invoked_at is None
+
+
+def test_push_admits_only_two_account_wide_sessions_across_different_kernels(
+    tmp_path, monkeypatch
+):
+    _, runner, notebook = _build_runner(tmp_path)
+    jobs = [
+        runner.submit_job(
+            RunOptions(
+                notebook=str(notebook),
+                title=f"capacity-run-{index}",
+                slug=f"capacity-run-{index}",
+            )
+        )
+        for index in range(1, 4)
+    ]
+
+    push_entered = Queue()
+    release_pushes = threading.Event()
+    calls = []
+    calls_lock = threading.Lock()
+
+    def fake_run_kaggle(account, command, timeout):
+        with calls_lock:
+            calls.append((account.id, tuple(command)))
+        push_entered.put(tuple(command))
+        if not release_pushes.wait(timeout=10):
+            raise TimeoutError("test did not release the fake Kaggle push")
+        return MagicMock(
+            returncode=0,
+            stdout="Kernel version 17 successfully pushed.",
+            stderr="",
+        )
+
+    monkeypatch.setattr(runner.account_manager, "run_kaggle", fake_run_kaggle)
+    results = {}
+    errors = []
+
+    def push_in_thread(job):
+        try:
+            results[job.id] = runner.push_job(job.id)
+        except Exception as exc:  # surfaced below as an assertion failure
+            errors.append(exc)
+
+    first = threading.Thread(target=push_in_thread, args=(jobs[0],))
+    second = threading.Thread(target=push_in_thread, args=(jobs[1],))
+
+    try:
+        first.start()
+        push_entered.get(timeout=5)
+        second.start()
+        push_entered.get(timeout=5)
+
+        # Two different kernels are already in the push phase for the same
+        # account. A third kernel must be rejected before calling Kaggle.
+        blocked = runner.push_job(jobs[2].id)
+        assert blocked.status == JobStatus.ERROR
+        assert blocked.submission_phase == "blocked_account_capacity"
+        assert blocked.push_invoked_at is None
+        assert len(calls) == 2
+
+    finally:
+        release_pushes.set()
+        first.join(timeout=10)
+        second.join(timeout=10)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert errors == []
+    assert results[jobs[0].id].status == JobStatus.SUBMITTED
+    assert results[jobs[1].id].status == JobStatus.SUBMITTED
+    assert runner.gpu_usage_by_account()[jobs[0].account_id][
+        "active_accelerator_jobs"
+    ] == 2
+
+    # A confirmed terminal state releases the account slot; the previously
+    # blocked job can then be pushed without creating a new notebook identity.
+    completed = runner.get_job(jobs[0].id)
+    completed.status = JobStatus.COMPLETE
+    completed.completed_at = utc_now_iso()
+    runner.save_job(completed)
+
+    retried = runner.push_job(jobs[2].id)
+    assert retried.status == JobStatus.SUBMITTED
+    assert retried.submission_phase == "acknowledged"
+    assert len(calls) == 3
+
+
 def test_submit_rejects_duplicate_active_kernel(tmp_path):
     storage, runner, notebook = _build_runner(tmp_path)
     options = RunOptions(notebook=str(notebook))
@@ -415,6 +535,60 @@ def test_submit_rejects_source_hash_mismatch_and_removes_staging(tmp_path):
 
     staging_root = tmp_path / "staging"
     assert list(staging_root.iterdir()) == []
+
+
+def test_submit_rejects_source_changed_before_inspection(tmp_path, monkeypatch):
+    _, runner, notebook = _build_runner(tmp_path)
+    digest = hashlib.sha256(notebook.read_bytes()).hexdigest()
+    original_inspect = runner.notebook_manager.inspect_notebook
+
+    def mutate_before_inspection(path):
+        target = Path(path)
+        data = json.loads(target.read_text(encoding="utf-8"))
+        data["cells"][0]["source"] = ["print('changed')"]
+        target.write_text(json.dumps(data), encoding="utf-8")
+        return original_inspect(path)
+
+    monkeypatch.setattr(
+        runner.notebook_manager,
+        "inspect_notebook",
+        mutate_before_inspection,
+    )
+
+    with pytest.raises(ValueError, match="hash changed during notebook inspection"):
+        runner.submit_job(
+            RunOptions(notebook=str(notebook), strip_outputs=True),
+            expected_source_hash=digest,
+        )
+
+    assert list((tmp_path / "staging").iterdir()) == []
+
+
+def test_submit_rejects_source_changed_during_staging(tmp_path, monkeypatch):
+    _, runner, notebook = _build_runner(tmp_path)
+    digest = hashlib.sha256(notebook.read_bytes()).hexdigest()
+    original_prepare = runner.notebook_manager.prepare_staging
+
+    def prepare_then_mutate(*args, **kwargs):
+        staging_path = original_prepare(*args, **kwargs)
+        data = json.loads(notebook.read_text(encoding="utf-8"))
+        data["cells"][0]["source"] = ["print('changed')"]
+        notebook.write_text(json.dumps(data), encoding="utf-8")
+        return staging_path
+
+    monkeypatch.setattr(
+        runner.notebook_manager,
+        "prepare_staging",
+        prepare_then_mutate,
+    )
+
+    with pytest.raises(ValueError, match="hash changed during staging"):
+        runner.submit_job(
+            RunOptions(notebook=str(notebook), strip_outputs=True),
+            expected_source_hash=digest,
+        )
+
+    assert list((tmp_path / "staging").iterdir()) == []
 
 
 def test_legacy_submit_preserves_same_kernel_rerun_behavior(tmp_path):
@@ -744,3 +918,46 @@ def test_load_jobs_strict_rejects_fifo_without_blocking(tmp_path):
 
     with pytest.raises(RuntimeError, match="not a regular file"):
         storage.load_jobs_strict()
+
+
+
+def test_acknowledged_version_survives_uncertain_status_observation():
+    job = JobRecord(
+        id="job_ack_uncertain",
+        account_id="acc_test",
+        username="alice",
+        kernel_slug="demo",
+        kernel_id="alice/demo",
+        title="Demo",
+        notebook_path="demo.ipynb",
+        staging_path="/tmp/demo",
+        status=JobStatus.UNKNOWN,
+        status_uncertain=True,
+        submission_phase="acknowledged",
+        remote_version_after="7",
+        remote_version_source="push_ack",
+    )
+
+    assert has_acknowledged_kernel_version(job) is True
+
+
+def test_unacknowledged_or_operator_inferred_version_remains_fenced():
+    base = JobRecord(
+        id="job_unack",
+        account_id="acc_test",
+        username="alice",
+        kernel_slug="demo",
+        kernel_id="alice/demo",
+        title="Demo",
+        notebook_path="demo.ipynb",
+        staging_path="/tmp/demo",
+        status=JobStatus.UNKNOWN,
+        status_uncertain=True,
+        submission_phase="outcome_unknown",
+        remote_version_after="7",
+        remote_version_source="push_ack",
+    )
+    assert has_acknowledged_kernel_version(base) is False
+    base.submission_phase = "acknowledged"
+    base.remote_version_source = "operator_attestation"
+    assert has_acknowledged_kernel_version(base) is False

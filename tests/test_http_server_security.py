@@ -42,15 +42,25 @@ class TestHttpServerSecurity(unittest.TestCase):
             self.server.shutdown()
         self.temp.cleanup()
 
-    def _start_server(self, allowed_hosts=None):
+    def _start_server(
+        self,
+        allowed_hosts=None,
+        *,
+        host="0.0.0.0",
+        require_tailscale_identity=False,
+        allowed_tailscale_users=None,
+    ):
         server = KaggleFleetServer(
-            host="0.0.0.0",
+            host=host,
             port=0,
             account_manager=self.accounts,
             notebook_manager=self.notebooks,
             runner=self.runner,
             storage=self.storage,
             allowed_hosts=allowed_hosts,
+            allow_unauthenticated_expose=True,
+            require_tailscale_identity=require_tailscale_identity,
+            allowed_tailscale_users=allowed_tailscale_users,
         )
         server.dispatcher.dispatch = Mock(return_value=(200, {"ok": True}))
         server.start_background()
@@ -67,6 +77,18 @@ class TestHttpServerSecurity(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_non_loopback_bind_requires_explicit_unauthenticated_exposure_opt_in(self):
+        with self.assertRaisesRegex(ValueError, "no built-in user authentication"):
+            KaggleFleetServer(
+                host="0.0.0.0",
+                port=0,
+                account_manager=self.accounts,
+                notebook_manager=self.notebooks,
+                runner=self.runner,
+                storage=self.storage,
+                allowed_hosts=["dashboard.example.test"],
+            )
+
     def test_server_defaults_to_loopback(self):
         server = KaggleFleetServer(
             port=0,
@@ -81,6 +103,72 @@ class TestHttpServerSecurity(unittest.TestCase):
             server.start_background()
         finally:
             server.shutdown()
+
+    def test_tailscale_identity_gates_api_and_static_assets(self):
+        self.server.shutdown()
+        self.server = self._start_server(
+            host="127.0.0.1",
+            allowed_hosts=["dashboard.example.test"],
+            allowed_tailscale_users=["alice@example.com"],
+        )
+
+        status, _ = self._request("GET", "/api/check")
+        self.assertEqual(status, 403)
+        status, _ = self._request("GET", "/")
+        self.assertEqual(status, 403)
+
+        wrong_identity = {"Tailscale-User-Login": "bob@example.com"}
+        status, _ = self._request("GET", "/api/check", headers=wrong_identity)
+        self.assertEqual(status, 403)
+        duplicate_identity_request = (
+            f"GET /api/check HTTP/1.0\r\n"
+            f"Host: 127.0.0.1:{self.server.server_port}\r\n"
+            "Tailscale-User-Login: alice@example.com\r\n"
+            "Tailscale-User-Login: bob@example.com\r\n\r\n"
+        ).encode("ascii")
+        self.assertEqual(self._raw_status(duplicate_identity_request), 403)
+        status, _ = self._request("GET", "/", headers=wrong_identity)
+        self.assertEqual(status, 403)
+        before = self.server.dispatcher.dispatch.call_count
+        status, _ = self._request(
+            "POST", "/api/check", headers=wrong_identity,
+            body=b"{}",
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(self.server.dispatcher.dispatch.call_count, before)
+
+        allowed_identity = {"Tailscale-User-Login": "Alice@Example.com"}
+        status, body = self._request("GET", "/api/check", headers=allowed_identity)
+        self.assertEqual(status, 200, body)
+        status, body = self._request("GET", "/", headers=allowed_identity)
+        self.assertEqual(status, 200, body)
+
+    def test_tailscale_identity_mode_requires_loopback_backend(self):
+        with self.assertRaisesRegex(ValueError, "requires a loopback backend"):
+            KaggleFleetServer(
+                host="0.0.0.0",
+                port=0,
+                account_manager=self.accounts,
+                notebook_manager=self.notebooks,
+                runner=self.runner,
+                storage=self.storage,
+                allow_unauthenticated_expose=True,
+                require_tailscale_identity=True,
+            )
+
+    def test_tailscale_user_allowlist_rejects_empty_and_duplicate_values(self):
+        for identities in (["alice@example.com", "alice@example.com"], [""]):
+            with self.subTest(identities=identities):
+                with self.assertRaises(ValueError):
+                    KaggleFleetServer(
+                        host="127.0.0.1",
+                        port=0,
+                        account_manager=self.accounts,
+                        notebook_manager=self.notebooks,
+                        runner=self.runner,
+                        storage=self.storage,
+                        allowed_tailscale_users=identities,
+                    )
 
     def test_wildcard_bind_still_enforces_host_allowlist(self):
         self.assertTrue(self.server.is_exposed)

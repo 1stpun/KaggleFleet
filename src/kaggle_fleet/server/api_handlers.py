@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 import shutil
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,9 @@ from ..kaggle_runner import KaggleRunner, PreflightError, empty_usage, quota_inf
 from ..models import JobStatus, RunOptions
 from ..monitor import LiveMonitor, MonitorStatusProvider
 from ..notebook_manager import NotebookManager, validate_params
-from ..output_manager import OutputAdapter, OutputError, ZipOutputManager
+from ..output_manager import (
+    OutputAdapter, OutputDownloadTaskManager, OutputError, ZipOutputManager,
+)
 from ..preflight import PreflightChecker
 from ..registry import NotebookRegistry, RegistryError
 from ..run_controller import (
@@ -65,6 +68,7 @@ class ApiDispatcher:
         allow_command_config: bool = True,
         output_adapter: OutputAdapter | None = None,
         status_provider: MonitorStatusProvider | None = None,
+        session_controllers: Mapping[str, Any] | None = None,
     ) -> None:
         # Configuring the shell-command notification channel runs commands on
         # this machine, so it is refused when the panel listens beyond loopback.
@@ -96,7 +100,12 @@ class ApiDispatcher:
         self.output_manager = ZipOutputManager(
             runner=self.runner, storage=self.storage, adapter=output_adapter
         )
+        self.output_download_tasks = OutputDownloadTaskManager(self.output_manager)
         self.monitor = LiveMonitor(self.runner, status_provider=status_provider)
+        from ..restart_manager import QueuedJobRestarter
+        self.restarter = QueuedJobRestarter(
+            self.runner, session_controllers=session_controllers
+        )
 
     def dispatch(
         self,
@@ -136,6 +145,14 @@ class ApiDispatcher:
 
             elif resource == "runs":
                 return self._handle_runs(method, clean_path[2:], query, body_data or {})
+
+            elif resource == "downloads":
+                if method != "GET" or len(clean_path) != 3:
+                    return 405, {"error": "GET /api/downloads/{task_id} is required"}
+                task = self.output_download_tasks.get(clean_path[2])
+                if task is None:
+                    return 404, {"error": "Download task not found"}
+                return 200, {"task": task}
 
             elif resource == "queue":
                 return self._handle_queue(method, clean_path[2:], query, body_data or {})
@@ -581,12 +598,17 @@ class ApiDispatcher:
                         attach_outputs=bool(body.get("attach_outputs") or body.get("bridge_outputs")),
                         bridge_outputs=bool(body.get("bridge_outputs", False)),
                         max_runtime=max_runtime,
+                        long_run=bool(body.get("long_run", False)),
                         **self._chain_args(body),
                     )
                 except PreflightError as e:
                     return 409, {"error": str(e), "preflight": e.checks}
                 except FileNotFoundError as e:
                     return 404, {"error": str(e)}
+                except ValueError as e:
+                    return 400, {"error": str(e)}
+                except OSError as e:
+                    return 400, {"error": str(e)}
                 return 201, {"success": True, "item": queue.public(item)}
             if method == "DELETE":
                 return 200, {"success": True,
@@ -1178,6 +1200,34 @@ class ApiDispatcher:
                         ),
                     }
 
+                if resolution == "acknowledged_status":
+                    job = self.controller.reconcile_acknowledged_status(
+                        confirmation_id,
+                        acknowledgement=body.get("acknowledgement", ""),
+                        remote_version_id=body.get("remote_version_id", ""),
+                        observed_status=body.get("observed_status", ""),
+                        note=body.get("note", ""),
+                    )
+                    resolved = self.controller.get(confirmation_id) or {}
+                    safe = {key: value for key, value in resolved.items() if key != "token"}
+                    return 200, {
+                        "success": True,
+                        "job": job.to_dict(),
+                        "confirmation": safe,
+                        "message": (
+                            f"Observed status {job.status} recorded for already "
+                            f"push-acknowledged Kaggle version {job.remote_version_after} "
+                            f"on {job.kernel_id}. The push acknowledgement and consumed "
+                            "confirmation remain preserved. "
+                            + (
+                                "Because this is a terminal status, the job no longer counts "
+                                "as an active accelerator session."
+                                if job.status in (JobStatus.COMPLETE, JobStatus.ERROR, JobStatus.CANCELLED)
+                                else "The job continues to reserve an active accelerator session."
+                            )
+                        ),
+                    }
+
                 if resolution == "submitted":
                     job = self.controller.reconcile_submitted(
                         confirmation_id,
@@ -1194,14 +1244,21 @@ class ApiDispatcher:
                         "confirmation": safe,
                         "message": (
                             f"Kaggle version {job.remote_version_after} was manually attached "
-                            f"to {job.kernel_id} as {job.status}. Exact-version logs, status "
-                            "refresh, output download and stop remain disabled because the "
-                            "current CLI addresses only the latest kernel version."
+                            f"to {job.kernel_id} as {job.status}. "
+                            + (
+                                "This terminal status no longer consumes an active accelerator "
+                                "session slot. "
+                                if job.status in (JobStatus.COMPLETE, JobStatus.ERROR, JobStatus.CANCELLED)
+                                else "This non-terminal status continues to reserve an active accelerator session. "
+                            )
+                            + "Exact-version status refresh, logs and output download remain available "
+                            "through the numeric version selector. Stop/delete remains disabled "
+                            "because Kaggle deletes the entire kernel, not one version."
                         ),
                     }
 
                 return 400, {
-                    "error": "resolution must be 'not_submitted' or 'submitted'."
+                    "error": "resolution must be 'not_submitted', 'submitted', or 'acknowledged_status'."
                 }
             except ControllerError as exc:
                 return 409, {"error": str(exc)}
@@ -1264,6 +1321,7 @@ class ApiDispatcher:
                                          JobStatus.QUEUED,
                                          JobStatus.RUNNING,
                                      ) else None)
+                    d.update(self.restarter.describe(j))
                     out.append(d)
 
                 return 200, {
@@ -1296,10 +1354,22 @@ class ApiDispatcher:
             if not job:
                 return 404, {"error": f"Job '{job_id}' not found"}
 
-            if (job.status != JobStatus.UNKNOWN and not job.status_uncertain
+            external_reconciliation = bool(
+                job.run_origin == "external"
+                and job.external_run_key
+                and not getattr(job, "external_run_superseded", False)
+                and refresh
+            )
+            if (
+                external_reconciliation
+                or (
+                    job.status != JobStatus.UNKNOWN
+                    and not job.status_uncertain
                     and (refresh or job.status in [
                         JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING
-                    ])):
+                    ])
+                )
+            ):
                 try:
                     # Preserve MCP/account routing instead of bypassing it with
                     # a direct Kaggle CLI poll.
@@ -1344,6 +1414,25 @@ class ApiDispatcher:
             if method != "GET":
                 return 405, {"error": "Method Not Allowed"}
             return self._run_report(job_id, query.get("format", ["json"])[0])
+
+        # POST /api/runs/:id/restart  {"confirm": true}
+        if len(sub_path) == 2 and sub_path[1] == "restart":
+            if method != "POST":
+                return 405, {"error": "Method Not Allowed"}
+            if body.get("confirm") is not True:
+                return 400, {
+                    "error": (
+                        "Restart cancels only this exact queued Kaggle version and then "
+                        'queues the same notebook/account as the next version. Send "confirm": true.'
+                    )
+                }
+            try:
+                result = self.restarter.request(job_id, mode="manual")
+            except RuntimeError as exc:
+                return 409, {"error": str(exc)}
+            except Exception as exc:
+                return 502, {"error": str(exc)}
+            return 202, result
 
         # POST /api/runs/:id/stop  {"confirm": true, "save_outputs": true}
         if len(sub_path) == 2 and sub_path[1] == "stop":
@@ -1393,18 +1482,31 @@ class ApiDispatcher:
             return 200, listing
 
         # POST /api/runs/:id/download-zip
+        # Accept either the legacy single-file shape {zip: name} or the
+        # multi-select shape {zips: [name, ...]}.
         if len(sub_path) == 2 and sub_path[1] == "download-zip":
             if method != "POST":
                 return 405, {"error": "Method Not Allowed"}
-            zip_name = (body.get("zip") or "").strip()
-            destination = (body.get("destination") or "").strip()
-            if not zip_name:
-                return 400, {"error": "'zip' is required"}
+            destination_value = body.get("destination")
             try:
-                if not destination:
-                    destination = str(
-                        self.output_manager.default_destination_dir(job_id, create=True)
+                destination = str(
+                    self.output_manager.resolve_api_destination_dir(
+                        job_id, destination_value, create=True
                     )
+                )
+                if "zips" in body:
+                    result = self.output_manager.download_zips(
+                        job_id,
+                        body.get("zips"),
+                        destination,
+                        overwrite=bool(body.get("overwrite", False)),
+                        version=body.get("version"),
+                    )
+                    return (200 if result.get("success") else 207), result
+
+                zip_name = (body.get("zip") or "").strip()
+                if not zip_name:
+                    return 400, {"error": "'zip' or 'zips' is required"}
                 result = self.output_manager.download_zip(
                     job_id,
                     zip_name,
@@ -1416,16 +1518,29 @@ class ApiDispatcher:
                 return 400, {"error": str(exc)}
             return (200 if result.get("success") else 409), result
 
-        # POST /api/runs/:id/download
+        # POST /api/runs/:id/download — asynchronous selected-file download.
         if len(sub_path) == 2 and sub_path[1] == "download":
             if method != "POST":
                 return 405, {"error": "Method Not Allowed"}
-            return 410, {
-                "error": (
-                    "Bulk output download is disabled in the REST API. Use /outputs "
-                    "with an exact version, select one ZIP, then use /download-zip."
-                ),
-                "zip_only": True,
-            }
+            files = body.get("files")
+            if not isinstance(files, list) or not files:
+                return 400, {"error": "'files' must be a non-empty array of output file names"}
+            destination_value = body.get("destination")
+            try:
+                destination = str(
+                    self.output_manager.resolve_api_destination_dir(
+                        job_id, destination_value, create=True
+                    )
+                )
+                task = self.output_download_tasks.start(
+                    job_id,
+                    files,
+                    destination,
+                    overwrite=bool(body.get("overwrite", False)),
+                    version=body.get("version"),
+                )
+            except OutputError as exc:
+                return 400, {"error": str(exc)}
+            return 202, {"task": task}
 
         return 404, {"error": "Endpoint Not Found"}

@@ -109,8 +109,9 @@ class TestKaggleMCPReadOnlyAdapter(unittest.TestCase):
         with self.assertRaisesRegex(MCPResponseError, "inconsistent notebook slug"):
             self.adapter(transport).get_notebook_info("alice", "demo")
 
-    def test_status_uses_server_version_selector(self):
+    def test_status_uses_captured_version_selector_when_available(self):
         transport = FakeMCPTransport({
+            "get_notebook_info": [_info(7), _info(7)],
             "get_notebook_session_status": {
                 "status": "COMPLETE",
                 "failure_message": "",
@@ -124,21 +125,122 @@ class TestKaggleMCPReadOnlyAdapter(unittest.TestCase):
         self.assertEqual(result.status, JobStatus.COMPLETE)
         self.assertFalse(result.uncertain)
         self.assertEqual(result.scope, "server_version_label")
-
-        self.assertEqual(transport.calls, [
-            (
-                "get_notebook_session_status",
-                {"request": {
+        self.assertEqual(
+            transport.calls,
+            [
+                ("get_notebook_info", {"request": {
+                    "userName": "alice", "kernelSlug": "demo"
+                }}),
+                ("get_notebook_session_status", {"request": {
                     "userName": "alice",
                     "kernelSlug": "demo",
                     "versionLabel": "v7",
                     "hasVersionLabel": True,
-                }},
-            )
-        ])
+                }}),
+                ("get_notebook_info", {"request": {
+                    "userName": "alice", "kernelSlug": "demo"
+                }}),
+            ],
+        )
+
+    def test_status_falls_back_to_published_request_after_selector_rejection(self):
+        transport = FakeMCPTransport({
+            "get_notebook_info": [_info(7), _info(7), _info(7)],
+            "get_notebook_session_status": [
+                MCPToolError("version selector is not supported by this runtime"),
+                {"status": "QUEUED"},
+            ],
+        })
+
+        result = self.adapter(transport).get_status_for_version(
+            "alice", "demo", 7
+        )
+
+        self.assertEqual(result.status, JobStatus.QUEUED)
+        self.assertEqual(
+            result.scope, "latest_session_version_guarded_not_server_pinned"
+        )
+        status_calls = [call for call in transport.calls if call[0] == "get_notebook_session_status"]
+        self.assertEqual(
+            [call[1]["request"] for call in status_calls],
+            [
+                {
+                    "userName": "alice",
+                    "kernelSlug": "demo",
+                    "versionLabel": "v7",
+                    "hasVersionLabel": True,
+                },
+                {"userName": "alice", "kernelSlug": "demo"},
+            ],
+        )
+
+    def test_status_fallback_refuses_if_version_changes_before_retry(self):
+        transport = FakeMCPTransport({
+            "get_notebook_info": [_info(7), _info(8)],
+            "get_notebook_session_status": [
+                MCPToolError("version selector unsupported")
+            ],
+        })
+        with self.assertRaisesRegex(MCPVersionError, "before unversioned status fallback"):
+            self.adapter(transport).get_status_for_version("alice", "demo", 7)
+        self.assertEqual(
+            [call[0] for call in transport.calls],
+            ["get_notebook_info", "get_notebook_session_status", "get_notebook_info"],
+        )
+
+    def test_status_refuses_version_mismatch_before_status_call(self):
+        transport = FakeMCPTransport({"get_notebook_info": _info(8)})
+        with self.assertRaisesRegex(MCPVersionError, "before status lookup"):
+            self.adapter(transport).get_status_for_version("alice", "demo", 7)
+        self.assertEqual([call[0] for call in transport.calls], ["get_notebook_info"])
+
+    def test_status_refuses_version_drift_during_status_call(self):
+        transport = FakeMCPTransport({
+            "get_notebook_info": [_info(7), _info(8)],
+            "get_notebook_session_status": {"status": "QUEUED"},
+        })
+        with self.assertRaisesRegex(MCPVersionError, "after status lookup"):
+            self.adapter(transport).get_status_for_version("alice", "demo", 7)
+        self.assertEqual(
+            [call[0] for call in transport.calls],
+            ["get_notebook_info", "get_notebook_session_status", "get_notebook_info"],
+        )
+
+    def test_cancel_session_for_version_fails_closed_without_session_id(self):
+        transport = FakeMCPTransport({"cancel_notebook_session": {"error_message": ""}})
+        client = self.adapter(transport)
+        self.assertFalse(client.supports_exact_session_cancellation)
+        with self.assertRaisesRegex(
+            MCPToolError,
+            "not session IDs.*no cancellation request was sent",
+        ):
+            client.cancel_session_for_version("alice", "demo", 17)
+        # Never send a notebook version or metadata ID as a kernel session ID.
+        self.assertEqual(transport.calls, [])
+
+    def test_cancel_session_for_version_requires_positive_version(self):
+        transport = FakeMCPTransport()
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            self.adapter(transport).cancel_session_for_version("alice", "demo", 0)
+        self.assertEqual(transport.calls, [])
+
+    def test_cancel_status_enums_are_mapped_conservatively(self):
+        for raw_status, expected in (
+            ("CANCEL_REQUESTED", JobStatus.QUEUED),
+            ("CANCEL_ACKNOWLEDGED", JobStatus.CANCELLED),
+            ("NEW_SCRIPT", JobStatus.UNKNOWN),
+        ):
+            with self.subTest(raw_status=raw_status):
+                transport = FakeMCPTransport({
+                    "get_notebook_info": [_info(7), _info(7)],
+                    "get_notebook_session_status": {"status": raw_status},
+                })
+                result = self.adapter(transport).get_status_for_version("alice", "demo", 7)
+                self.assertEqual(result.status, expected)
 
     def test_status_unknown_future_enum_is_uncertain(self):
         transport = FakeMCPTransport({
+            "get_notebook_info": [_info(7), _info(7)],
             "get_notebook_session_status": {
                 "status": "NEW_SCRIPT",
             },
@@ -153,23 +255,17 @@ class TestKaggleMCPReadOnlyAdapter(unittest.TestCase):
 
     def test_status_rejects_nonexistent_version(self):
         transport = FakeMCPTransport({
-            "get_notebook_session_status": {
-                "isError": True,
-                "content": [{
-                    "type": "text",
-                    "text": "Kernel version with label 'v999' not found.",
-                }],
-            },
+            "get_notebook_info": _info(7),
         })
 
-        with self.assertRaises(MCPToolError):
+        with self.assertRaises(MCPVersionError):
             self.adapter(transport).get_status_for_version(
                 "alice", "demo", 999
             )
 
         self.assertEqual(
             [call[0] for call in transport.calls],
-            ["get_notebook_session_status"],
+            ["get_notebook_info"],
         )
 
     def test_output_listing_paginates_and_never_exposes_signed_urls(self):
@@ -249,7 +345,6 @@ class TestKaggleMCPReadOnlyAdapter(unittest.TestCase):
     def test_exact_version_download_returns_redacted_redirect_handle(self):
         signed = "https://storage.example/download?signature=secret-value"
         transport = FakeMCPTransport({
-            "get_notebook_info": [_info(7), _info(7)],
             "download_notebook_output": {"url": signed},
         })
         redirect = self.adapter(transport).get_output_download_redirect(
@@ -257,7 +352,7 @@ class TestKaggleMCPReadOnlyAdapter(unittest.TestCase):
         )
         self.assertEqual(redirect.url, signed)
         self.assertNotIn("secret-value", repr(redirect))
-        self.assertEqual(transport.calls[1], (
+        self.assertEqual(transport.calls[0], (
             "download_notebook_output",
             {
                 "request": {
@@ -280,7 +375,6 @@ class TestKaggleMCPReadOnlyAdapter(unittest.TestCase):
 
     def test_download_rejects_non_https_redirect(self):
         transport = FakeMCPTransport({
-            "get_notebook_info": [_info(7)],
             "download_notebook_output": {"url": "http://storage.example/file.zip"},
         })
         with self.assertRaisesRegex(MCPResponseError, "unsafe redirect"):

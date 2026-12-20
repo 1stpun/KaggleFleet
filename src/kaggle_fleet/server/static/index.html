@@ -52,7 +52,7 @@
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="accounts"><svg class="icon"><use href="#i-users"/></svg>Accounts</button>
     <button class="tab" data-tab="launch"><svg class="icon"><use href="#i-rocket"/></svg><span>Launch<span class="label-long"> notebook</span></span></button>
-    <button class="tab" data-tab="jobs"><svg class="icon"><use href="#i-activity"/></svg>Jobs<span id="active-jobs-count" class="count hidden">0</span></button>
+    <button class="tab" data-tab="jobs"><svg class="icon"><use href="#i-activity"/></svg>Jobs<span id="active-jobs-count" class="count hidden" title="Confirmed active jobs">0</span></button>
     <button class="tab" data-tab="queue"><svg class="icon"><use href="#i-list"/></svg>Queue<span id="queue-count" class="count hidden">0</span></button>
     <button class="tab" data-tab="settings"><svg class="icon"><use href="#i-settings"/></svg>Settings</button>
   </nav>
@@ -277,7 +277,19 @@
         <p>Status is refreshed from Kaggle while a job is queued or running.</p>
       </div>
       <div class="actions filters">
-        <select id="jobs-filter" class="input"><option value="">All accounts</option></select>
+        <select id="jobs-filter" class="input" aria-label="Filter jobs by account"><option value="">All accounts</option></select>
+        <select id="jobs-status-filter" class="input" aria-label="Filter jobs by status">
+          <option value="">All statuses</option>
+          <option value="QUEUED">Queued</option>
+          <option value="STAGING">Staging</option>
+          <option value="SUBMITTED">Submitted</option>
+          <option value="RUNNING">Running</option>
+          <option value="UNKNOWN">Unknown</option>
+          <option value="COMPLETE">Complete</option>
+          <option value="DOWNLOADED">Downloaded</option>
+          <option value="ERROR">Error</option>
+          <option value="CANCELLED">Cancelled</option>
+        </select>
         <label class="toggle-line"><input type="checkbox" id="jobs-auto" checked>Auto-refresh</label>
         <button class="btn" data-action="reload-jobs"><svg class="icon"><use href="#i-refresh"/></svg>Refresh</button>
       </div>
@@ -473,11 +485,11 @@
     <form id="reconcile-form" class="modal-body form" autocomplete="off">
       <div class="callout warn">
         <svg class="icon"><use href="#i-info"/></svg>
-        <span>This is a manual evidence record, not a Kaggle lookup. Open the exact kernel on Kaggle, inspect its version history, and enter the version ID and state shown for that exact version. Do not use a newer or unrelated version.</span>
+        <span id="reconcile-callout">This is a manual evidence record. Verify the exact notebook version and current session status on Kaggle before recording it.</span>
       </div>
       <div id="reconcile-target" class="review-hash"></div>
       <div class="field">
-        <label for="reconcile-version">Exact Kaggle version ID</label>
+        <label id="reconcile-version-label" for="reconcile-version">Exact Kaggle version ID</label>
         <input id="reconcile-version" class="input mono" type="text" inputmode="numeric" pattern="[1-9][0-9]{0,31}" maxlength="32" required placeholder="Numeric script version ID">
       </div>
       <div class="field">
@@ -499,7 +511,7 @@
         <input id="reconcile-ack" type="checkbox" required>
         I verified this exact kernel and version on Kaggle; the version ID and observed status above match that page.
       </label>
-      <div class="hint">For operator-attested versions, automatic status refresh, logs, output download and kernel deletion stay disabled because the current Kaggle CLI commands address the latest kernel version rather than a pinned version.</div>
+      <div class="hint" id="reconcile-hint">Verify the current status for the exact Kaggle version before recording it.</div>
       <div class="modal-foot">
         <button type="button" class="btn" data-close>Cancel</button>
         <button type="submit" class="btn btn-primary" id="btn-reconcile-submit">Record verification</button>
@@ -671,12 +683,23 @@
           <button class="btn" data-action="remote-outputs-load-version">Load version</button>
         </div>
       </div>
-      <div class="files-list" id="remote-outputs-list" style="margin-top:12px"></div>
+      <div class="field" style="margin-top:12px">
+        <label for="remote-outputs-destination">Destination directory under KaggleFleet outputs</label>
+        <input id="remote-outputs-destination" class="input mono" type="text" autocomplete="off" spellcheck="false" placeholder="experiment/seed-44">
+        <div class="hint">Relative paths are created under the configured outputs directory. Absolute paths are accepted only beneath that root; symbolic-link paths are refused.</div>
+      </div>
+      <div class="files-list remote-output-list" id="remote-outputs-list" style="margin-top:12px"></div>
+      <div id="remote-download-progress" class="progress-box hidden" style="margin-top:12px">
+        <div class="meter-row"><span id="remote-download-status">Preparing download…</span><strong id="remote-download-percent">—</strong></div>
+        <div class="meter"><span id="remote-download-meter" style="width:0%"></span></div>
+        <p class="hint" id="remote-download-detail" style="margin-top:6px"></p>
+      </div>
       <p class="hint" id="remote-outputs-location" style="margin-top:10px"></p>
-      <p class="hint">Only one explicitly selected ZIP is downloaded per action. Archives are not extracted; checkpoint files are not downloadable.</p>
+      <p class="hint">Select one or more output files. Files are saved individually from this exact version; ZIP archives are not extracted. Checkpoint files remain excluded.</p>
     </div>
     <div class="modal-foot">
       <button class="btn" data-close>Close</button>
+      <button class="btn btn-primary" data-action="remote-outputs-download-selected">Download selected files</button>
     </div>
   </div>
 </div>

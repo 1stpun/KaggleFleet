@@ -8,11 +8,13 @@ import csv
 import hashlib
 import io
 import json
+import math
 import re
 import shutil
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta, UTC
 from contextlib import contextmanager
 from pathlib import Path
 from collections.abc import Iterator
@@ -20,7 +22,8 @@ from typing import Any
 
 from . import config
 from .account_manager import AccountManager
-from .models import Account, JobRecord, JobStatus, RunOptions, utc_now_iso
+from .models import (Account, JobRecord, JobStatus, RunOptions,
+                     has_acknowledged_kernel_version, utc_now_iso)
 from .notebook_manager import NotebookManager, inject_parameters
 from .storage import StorageEngine
 from .source_manager import sha256_file
@@ -100,7 +103,13 @@ class PreflightError(ValueError):
 
 
 def empty_usage() -> dict[str, Any]:
-    return {"gpu_hours": 0.0, "tpu_hours": 0.0, "active_jobs": 0}
+    return {
+        "gpu_hours": 0.0,
+        "tpu_hours": 0.0,
+        "active_jobs": 0,
+        "active_accelerator_jobs": 0,
+        "active_unknown_hardware_jobs": 0,
+    }
 
 
 def run_kind(options: RunOptions | None) -> str | None:
@@ -138,11 +147,63 @@ def accelerator_kind(job: JobRecord) -> str | None:
     return "gpu"
 
 
+def has_unknown_external_hardware_session(job: JobRecord) -> bool:
+    """Return true for an active external run whose accelerator is unverified.
+
+    These runs remain visible in ``active_jobs`` and in a separate uncertainty
+    counter. They are deliberately not classified as confirmed accelerator
+    sessions: treating every unknown CPU/GPU setting as GPU can falsely block
+    an account that is running CPU-only notebooks. The caller must surface the
+    uncertainty so operators know that Kaggle may still count the session.
+    """
+    if job.run_origin != "external" or getattr(job, "external_run_superseded", False):
+        return False
+    if job.status not in _ACTIVE and not job.status_uncertain:
+        return False
+    accelerator = (job.accelerator or "").strip().lower()
+    return accelerator in {"", "unknown"}
+
+
+def occupies_accelerator_session(job: JobRecord) -> bool:
+    """Whether a job must reserve one of the account's batch-session slots.
+
+    A locally staged QUEUED job is not a Kaggle session until the push marker
+    or Kaggle acknowledgement exists. A push-invoked or UNKNOWN job is counted
+    conservatively because Kaggle may already have accepted it. External runs
+    with known GPU/TPU metadata reserve a slot. External runs with unknown
+    metadata are tracked separately and surfaced as a warning; they are not
+    silently promoted to confirmed accelerator sessions.
+    """
+    if job.status in _FINISHED:
+        return False
+    if job.run_origin == "external":
+        if getattr(job, "external_run_superseded", False):
+            return False
+        # Unknown hardware is handled through the separate uncertainty counter.
+        if has_unknown_external_hardware_session(job):
+            return False
+        # Known CPU-only external runs must not consume a GPU/TPU reservation.
+        if accelerator_kind(job) is None:
+            return False
+        return job.status in _ACTIVE or job.status_uncertain
+    if accelerator_kind(job) is None:
+        return False
+    if job.status_uncertain or job.status == JobStatus.UNKNOWN:
+        return True
+    if job.status in (JobStatus.SUBMITTED, JobStatus.RUNNING):
+        return True
+    if job.status == JobStatus.QUEUED:
+        return bool(job.submitted_at or job.started_at or job.push_invoked_at)
+    if job.status == JobStatus.STAGING:
+        return bool(job.push_invoked_at)
+    return False
+
+
 def quota_info(now: Any = None) -> dict[str, Any]:
     """When the current Kaggle quota week started and when it next resets (UTC)."""
-    from datetime import datetime, timezone
+    from datetime import datetime, UTC
 
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     start, reset = config.quota_window(now)
     return {
         "quota_window_start": start.isoformat(),
@@ -182,8 +243,13 @@ class KaggleRunner:
 
     # -- smart account selection -----------------------------------------------
 
-    def resolve_account(self, account_id: str | None, options: RunOptions | None = None
-                        ) -> tuple[Account, bool]:
+    def resolve_account(
+        self,
+        account_id: str | None,
+        options: RunOptions | None = None,
+        *,
+        use_actual_quota: bool | None = None,
+    ) -> tuple[Account, bool]:
         """
         (account, auto_routed) for a run. ``account_id`` may be an id, a
         username, ``"auto"`` (see `select_best_account`) or empty for the
@@ -191,7 +257,13 @@ class KaggleRunner:
         silent fallback to another person's account.
         """
         if account_id and account_id.strip().lower() in AUTO_ACCOUNT_VALUES:
-            return self.select_best_account(options), True
+            allow_quota_refresh = (
+                self._options_have_executable_code(options)
+                if use_actual_quota is None else bool(use_actual_quota)
+            )
+            return self.select_best_account(
+                options, use_actual_quota=allow_quota_refresh
+            ), True
         if account_id:
             account = self.account_manager.get_account(account_id)
             if not account:
@@ -202,15 +274,51 @@ class KaggleRunner:
             raise ValueError("No Kaggle account found. Please add or activate an account first.")
         return account, False
 
-    def select_best_account(self, options: RunOptions | str | None = None) -> Account:
+    def _options_have_executable_code(self, options: RunOptions | None) -> bool:
+        """Whether a local RunOptions notebook is safe to quota-route against.
+
+        Invalid or empty local notebooks must fail locally without querying
+        Kaggle quota for every account. Non-RunOptions callers (for example a
+        scheduler that already validated its source) retain live quota ranking.
+        """
+        if options is None or not options.notebook:
+            return True
+        try:
+            _, data = self.notebook_manager.inspect_notebook(options.notebook)
+        except Exception:
+            return False
+        cells = data.get("cells") if isinstance(data, dict) else None
+        return bool(
+            isinstance(cells, list)
+            and any(
+                isinstance(cell, dict)
+                and cell.get("cell_type") == "code"
+                and _source_text(cell).strip()
+                for cell in cells
+            )
+        )
+
+    def select_best_account(
+        self,
+        options: RunOptions | str | None = None,
+        *,
+        use_actual_quota: bool | None = None,
+    ) -> Account:
         """
         Pick the account for a new run: `status == "valid"`, fewer than
-        `MAX_ACCELERATOR_SESSIONS` active jobs (for GPU/TPU runs), then the
-        most estimated quota hours left this week for that accelerator, then
-        the fewest active jobs, then the least recently used.
+        `MAX_ACCELERATOR_SESSIONS` confirmed accelerator sessions (for GPU/TPU
+        runs), preferring accounts with fewer unknown-hardware external runs,
+        then fresh Kaggle quota remaining (when enabled), Fleet-estimated quota
+        otherwise, fewer active jobs, and least recently used. Fresh snapshots
+        reporting zero remaining hours exclude that account for this run kind.
 
         Raises ``ValueError`` if no account qualifies.
         """
+        if use_actual_quota is None:
+            use_actual_quota = (
+                self._options_have_executable_code(options)
+                if isinstance(options, RunOptions) else True
+            )
         kind = run_kind(options) if not isinstance(options, str) else run_kind(
             RunOptions(notebook="", accelerator=options))
         valid = [a for a in self.account_manager.list_accounts() if a.status == "valid"]
@@ -219,19 +327,86 @@ class KaggleRunner:
                              "Run `kfleet account test` or sign in again.")
         usage = self.gpu_usage_by_account()
         candidates = []
+        capacity_eligible = 0
+        fresh_quota_exhausted = 0
+        resource_name = (kind or "gpu").upper()
         for a in valid:
             u = usage.get(a.id, empty_usage())
-            if kind and u["active_jobs"] >= config.MAX_ACCELERATOR_SESSIONS:
-                continue
-            left = quota_hours(a, kind or "gpu") - u[f"{kind or 'gpu'}_hours"]
-            candidates.append((-left, u["active_jobs"], a.last_used_at or "", a))
-        if not candidates:
-            raise ValueError(
-                f"Every valid account already has {config.MAX_ACCELERATOR_SESSIONS} active "
-                "sessions. Wait for one to finish (refresh with `kfleet run status <job>`)."
+            active_accelerator_jobs = u.get(
+                "active_accelerator_jobs", u.get("active_jobs", 0)
             )
-        candidates.sort(key=lambda t: t[:3])
-        return candidates[0][3]
+            if kind and active_accelerator_jobs >= config.MAX_ACCELERATOR_SESSIONS:
+                continue
+            capacity_eligible += 1
+            unknown_hardware_jobs = (
+                int(u.get("active_unknown_hardware_jobs", 0) or 0) if kind else 0
+            )
+            estimated_left = quota_hours(a, kind or "gpu") - float(
+                u.get(f"{kind or 'gpu'}_hours", 0.0) or 0.0
+            )
+            quota_is_fresh = False
+            remaining = None
+            if kind and use_actual_quota:
+                try:
+                    snapshot = self.account_manager.get_actual_quota(a.id)
+                except Exception:
+                    snapshot = {"status": "unavailable", "resources": {}}
+                if not isinstance(snapshot, dict):
+                    snapshot = {"status": "unavailable", "resources": {}}
+                resources = snapshot.get("resources")
+                resource = resources.get(resource_name) if isinstance(resources, dict) else None
+                if (
+                    str(snapshot.get("status", "")).lower() == "fresh"
+                    and isinstance(resource, dict)
+                ):
+                    raw_remaining = resource.get("remaining_hours")
+                    try:
+                        parsed_remaining = float(raw_remaining)
+                        if (
+                            not isinstance(raw_remaining, bool)
+                            and math.isfinite(parsed_remaining)
+                            and parsed_remaining >= 0
+                        ):
+                            quota_is_fresh = True
+                            remaining = parsed_remaining
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+
+            if quota_is_fresh and remaining is not None:
+                if remaining <= 0:
+                    fresh_quota_exhausted += 1
+                    continue
+                quota_remaining_for_rank = remaining
+                quota_confidence_rank = 0
+            else:
+                # Stale/unavailable Kaggle data is not authoritative. Keep the
+                # account eligible and rank it using Fleet's estimate only.
+                quota_remaining_for_rank = estimated_left
+                quota_confidence_rank = 1
+
+            candidates.append((
+                unknown_hardware_jobs,
+                active_accelerator_jobs,
+                quota_confidence_rank,
+                -quota_remaining_for_rank,
+                u["active_jobs"],
+                a.last_used_at or "",
+                a,
+            ))
+        if not candidates:
+            if capacity_eligible == 0:
+                raise ValueError(
+                    f"Every valid account already has {config.MAX_ACCELERATOR_SESSIONS} active "
+                    "sessions. Wait for one to finish (refresh with `kfleet run status <job>`)."
+                )
+            if fresh_quota_exhausted == capacity_eligible:
+                raise ValueError(
+                    f"Kaggle reports no remaining {resource_name} quota for any account "
+                    "with available session capacity. Refresh quota or wait for the next reset."
+                )
+            raise ValueError("No account is currently eligible for this accelerator run.")
+        candidates.sort(key=lambda t: t[:6])
+        return candidates[0][6]
 
     # -- preflight checks ------------------------------------------------------
 
@@ -324,23 +499,105 @@ class KaggleRunner:
                 add("error", "account_invalid",
                     f"Account '{account.username}' failed its last sign-in test.")
             u = self.gpu_usage_by_account().get(account.id, empty_usage())
-            if kind and u["active_jobs"] >= config.MAX_ACCELERATOR_SESSIONS:
+            active_accelerator_jobs = u.get(
+                "active_accelerator_jobs", u.get("active_jobs", 0)
+            )
+            if kind and active_accelerator_jobs >= config.MAX_ACCELERATOR_SESSIONS:
                 add("error", "account_busy",
-                    f"Account '{account.username}' already has {u['active_jobs']} active runs "
+                    f"Account '{account.username}' already has "
+                    f"{active_accelerator_jobs} active accelerator runs "
                     f"(Kaggle allows {config.MAX_ACCELERATOR_SESSIONS}). Use --account auto, wait, "
-                    "or refresh stale jobs with `kfleet run status <job>`.")
-            if kind:
-                quota = quota_hours(account, kind)
-                used = u[f"{kind}_hours"]
+                    "or refresh stale jobs with `kfleet run status <job>`." )
+
+            unknown_hardware_jobs = int(u.get("active_unknown_hardware_jobs", 0) or 0)
+            if kind and unknown_hardware_jobs > 0:
+                add(
+                    "warning",
+                    "accelerator_hardware_unknown",
+                    f"{unknown_hardware_jobs} active external run(s) on '{account.username}' "
+                    "have unknown accelerator metadata. They are not counted as confirmed "
+                    "GPU/TPU sessions to avoid falsely blocking CPU-only runs, but Kaggle may "
+                    "still count them if they use an accelerator. Connect this account's "
+                    "Kaggle MCP metadata or verify the runs in Kaggle before relying on the "
+                    "remaining session capacity.",
+                )
+
+            # Do not call Kaggle just to inspect quota when another preflight
+            # error has already made this submission impossible. In
+            # particular, a notebook with no executable code must fail
+            # locally without invoking the Kaggle CLI.
+            has_blocking_error = any(item["level"] == "error" for item in checks)
+            if kind and not has_blocking_error and account.status != "invalid":
                 label = kind.upper()
-                if used >= quota:
-                    add("error", "quota_exhausted",
-                        f"Account '{account.username}' has used ~{used:.1f} of {quota:.0f} {label} "
-                        "hours this week (estimate).")
-                elif quota - used < QUOTA_LOW_HOURS:
-                    add("warning", "quota_low",
-                        f"Account '{account.username}' has ~{quota - used:.1f} {label} hours left "
-                        "this week (estimate).")
+                estimated_used = float(u.get(f"{kind}_hours", 0.0) or 0.0)
+                configured_quota = quota_hours(account, kind)
+                estimated_remaining = configured_quota - estimated_used
+
+                # Fresh Kaggle quota is authoritative. Fleet history is only
+                # a warning signal when it approaches or exceeds the
+                # configured quota; it must never create a hard block.
+                try:
+                    quota_snapshot = self.account_manager.get_actual_quota(account.id)
+                except Exception:
+                    quota_snapshot = {"status": "unavailable", "resources": {}}
+                quota_status = str(quota_snapshot.get("status", "unavailable")).lower()
+                resource = (quota_snapshot.get("resources") or {}).get(label)
+                remaining = None
+                if isinstance(resource, dict):
+                    try:
+                        candidate = float(resource.get("remaining_hours"))
+                        if candidate >= 0 and candidate < float("inf"):
+                            remaining = candidate
+                    except (TypeError, ValueError):
+                        remaining = None
+
+                if quota_status == "fresh" and remaining is not None:
+                    total = resource.get("total_hours")
+                    total_text = (
+                        f" of {float(total):.1f} {label} hours"
+                        if isinstance(total, (int, float)) and total >= 0
+                        else f" {label} hours"
+                    )
+                    if remaining <= 0:
+                        add(
+                            "error", "quota_exhausted",
+                            f"Kaggle reports no {label} quota remaining for account "
+                            f"'{account.username}' (0.0 remaining{total_text}).",
+                        )
+                    elif remaining < QUOTA_LOW_HOURS:
+                        add(
+                            "warning", "quota_low",
+                            f"Kaggle reports {remaining:.1f} {label} hours remaining for "
+                            f"'{account.username}'.",
+                        )
+                else:
+                    stale_remaining_is_low = (
+                        quota_status == "stale"
+                        and remaining is not None
+                        and remaining < QUOTA_LOW_HOURS
+                    )
+                    if estimated_remaining < 0 or stale_remaining_is_low:
+                        detail = (
+                            f"Fleet history estimates {estimated_used:.1f} {label} h used "
+                            f"against a configured {configured_quota:.1f} h allowance. "
+                        )
+                        if stale_remaining_is_low:
+                            detail += (
+                                f"The last Kaggle snapshot is stale ({remaining:.1f} h remaining). "
+                            )
+                        else:
+                            detail += "Kaggle's current quota could not be verified. "
+                        add(
+                            "warning", "quota_unverified",
+                            f"{detail}This estimate is informational only and will not block the run.",
+                        )
+                    elif estimated_remaining < QUOTA_LOW_HOURS:
+                        add(
+                            "warning", "quota_low",
+                            f"Fleet history estimates only {max(0.0, estimated_remaining):.1f} "
+                            f"{label} hours remaining for '{account.username}'. Kaggle's quota "
+                            "page is authoritative; this is not a hard limit.",
+                        )
 
         if options.force:
             for c in checks:
@@ -782,11 +1039,15 @@ class KaggleRunner:
         (`runtime_seconds`); otherwise it is push -> observed end, capped at
         Kaggle's 12 h session limit, so a hub that was offline when a run
         finished can no longer bill it for the whole gap. GPU and TPU quotas
-        are separate. Only jobs launched through KaggleFleet are counted.
+        are separate. Active session accounting also includes discovered
+        external runs with known GPU/TPU metadata. Active external runs with
+        unavailable accelerator metadata are tracked separately as uncertain
+        sessions; preflight warns rather than falsely treating them as a
+        confirmed accelerator slot.
         """
-        from datetime import datetime, timedelta, timezone
+        from datetime import datetime, timedelta, UTC
 
-        now = now or datetime.now(timezone.utc)
+        now = now or datetime.now(UTC)
         since, _ = config.quota_window(now)
         cap = timedelta(seconds=config.KAGGLE_SESSION_LIMIT_SECONDS)
         usage: dict[str, dict[str, Any]] = {}
@@ -795,16 +1056,48 @@ class KaggleRunner:
             if not ts:
                 return None
             try:
-                return datetime.fromisoformat(ts)
-            except ValueError:
+                value = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
                 return None
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=UTC)
+            return value.astimezone(UTC)
 
-        for job in self.list_jobs_strict(limit=10_000):
+        all_jobs = self.list_jobs_strict(limit=10_000)
+        seen_external_runs: set[tuple[str, str, str]] = set()
+        for job in all_jobs:
             u = usage.setdefault(job.account_id, empty_usage())
-            if job.status in (
-                JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING
+            u.setdefault("active_accelerator_jobs", 0)
+            u.setdefault("active_unknown_hardware_jobs", 0)
+            if getattr(job, "external_run_superseded", False):
+                continue
+
+            # Older databases may already contain duplicate external records
+            # for one Kaggle execution. Count that identity once for quota and
+            # session accounting, even before records are manually compacted.
+            if job.run_origin == "external" and job.external_run_key:
+                identity = (
+                    job.account_id,
+                    job.kernel_id.casefold(),
+                    job.external_run_key,
+                )
+                if identity in seen_external_runs:
+                    continue
+                seen_external_runs.add(identity)
+
+            # A later version fences status/log queries for the previous
+            # version, but does not prove that its accelerator session stopped.
+            # Keep active/uncertain internal versions in capacity accounting;
+            # only duplicate external rows for one exact Kaggle execution are
+            # collapsed above.
+            if job.status in _ACTIVE or (
+                job.status_uncertain and job.status not in _FINISHED
             ):
                 u["active_jobs"] += 1
+            if has_unknown_external_hardware_session(job):
+                u["active_unknown_hardware_jobs"] += 1
+            if occupies_accelerator_session(job):
+                u["active_accelerator_jobs"] += 1
             kind = accelerator_kind(job)
             if kind is None:
                 continue
@@ -854,10 +1147,16 @@ class KaggleRunner:
         for job in jobs:
             latest.setdefault(job.kernel_id, job.id)
         for job in jobs:
-            # `kernels logs` returns the newest version's logs only, so a job
-            # that was re-pushed under the same slug can't be measured.
+            pinned_version = (
+                job.remote_version_source in {"push_ack", "operator_attestation"}
+                and str(job.remote_version_after or "").isdigit()
+                and int(str(job.remote_version_after or "0")) > 0
+            )
+            # Exact-version selectors let acknowledged/manual-attested runs
+            # be measured independently. Legacy rows without a pinned version
+            # remain latest-only and must never consume a newer run's logs.
             if (job.runtime_seconds is not None or not (job.started_at or job.submitted_at)
-                    or latest[job.kernel_id] != job.id
+                    or (not pinned_version and latest[job.kernel_id] != job.id)
                     or accelerator_kind(job) is None
                     or job.status not in _FINISHED
                     or (job.completed_at or job.started_at or job.submitted_at) < since.isoformat()):
@@ -880,9 +1179,22 @@ class KaggleRunner:
                     raise
                 except Exception:
                     return False
+            kernel_ref = job.kernel_id
+            if job.run_origin != "external" and job.remote_version_source in {
+                "push_ack", "operator_attestation"
+            }:
+                try:
+                    version = self._validated_kernel_version(job.remote_version_after or "")
+                except ValueError:
+                    return False
+                kernel_ref = f"{job.kernel_id}/{version}"
+            elif job.run_origin != "external" and self._superseded(job):
+                # Do not attribute a newer version's log duration to a legacy
+                # row whose exact Kaggle version was never recorded.
+                return False
             try:
                 proc = self.account_manager.run_kaggle(
-                    account, ["kernels", "logs", job.kernel_id], timeout=60,
+                    account, ["kernels", "logs", kernel_ref], timeout=60,
                 )
             except Exception:
                 return False
@@ -918,19 +1230,93 @@ class KaggleRunner:
                 return None
             return JobRecord.from_dict(max(matches, key=lambda j: j.get("created_at") or ""))
 
-    def _superseded(self, job: JobRecord) -> bool:
-        """True when a newer job pushed the same kernel (so Kaggle reports that one)."""
-        if not job.kernel_id or not (job.submitted_at or job.started_at):
-            return False
-        for j in self.storage.load_jobs_strict()["jobs"]:
-            if (j.get("kernel_id") == job.kernel_id and j.get("id") != job.id
-                    and (j.get("submitted_at") or j.get("started_at"))
-                    and (j.get("created_at") or "") > (job.created_at or "")):
-                return True
-        return False
+    def _superseded_at(
+        self,
+        job: JobRecord,
+        *,
+        jobs: list[JobRecord] | None = None,
+    ) -> datetime | None:
+        """Return the first later push time that supersedes this kernel run.
+
+        A prior push may be outcome-unknown and therefore have no
+        ``submitted_at`` or ``started_at``. A subsequently acknowledged version
+        still proves the old latest-version endpoint has been overwritten.
+        Compare execution markers rather than row creation order because jobs
+        may spend time in the queue before they are actually pushed.
+        """
+        if not job.kernel_id:
+            return None
+
+        def parse_utc(value: str | None) -> datetime | None:
+            if not value:
+                return None
+            try:
+                parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            return parsed.astimezone(UTC)
+
+        old_marker = parse_utc(
+            job.submitted_at or job.started_at or job.push_invoked_at or job.created_at
+        )
+        if old_marker is None:
+            return None
+
+        candidates = jobs if jobs is not None else self.list_jobs_strict(limit=10_000)
+        later_pushes: list[datetime] = []
+        for candidate in candidates:
+            if (
+                candidate.id == job.id
+                or candidate.account_id != job.account_id
+                or candidate.kernel_id.casefold() != job.kernel_id.casefold()
+            ):
+                continue
+            candidate_marker = parse_utc(candidate.submitted_at or candidate.started_at)
+            if candidate_marker is not None and candidate_marker > old_marker:
+                later_pushes.append(candidate_marker)
+
+        return min(later_pushes) if later_pushes else None
+
+    def _superseded(
+        self,
+        job: JobRecord,
+        *,
+        jobs: list[JobRecord] | None = None,
+    ) -> bool:
+        """True when a later submitted record supersedes this kernel execution."""
+        return self._superseded_at(job, jobs=jobs) is not None
+
+    def _annotate_internal_run_superseded(self, job: JobRecord) -> JobRecord:
+        """Annotate an old version without replacing its last verified status.
+
+        Legacy rows without an exact recorded version cannot safely use the
+        latest-version endpoint after a later push. Preserve their last
+        observation and reservation; never copy the newer version's status.
+        """
+        if job.status in _FINISHED:
+            return job
+        message = (
+            "A newer version of this Kaggle kernel was acknowledged, but this legacy row "
+            "has no exact version identity. KaggleFleet cannot safely query the latest "
+            "version on its behalf; the last observation and accelerator reservation "
+            "remain until this run is reconciled."
+        )
+        if job.status_poll_error == message:
+            return job
+        job.status_poll_next_at = None
+        job.status_poll_error = message
+        job.last_log_snippet = message
+        self.save_job(job)
+        return job
 
     def _assert_external_run_is_latest(self, job: JobRecord) -> None:
         """Fail closed unless Kaggle still lists this exact external run as latest."""
+        if getattr(job, "external_run_superseded", False):
+            raise ExternalRunSupersededError(
+                "This external execution was already superseded by a newer run."
+            )
         if job.run_origin != "external" or not job.external_run_key:
             raise RuntimeError("External run has no verified lastRunTime identity.")
         account = self.account_manager.get_account(job.account_id)
@@ -938,7 +1324,7 @@ class KaggleRunner:
             raise RuntimeError("The linked Kaggle account for this external run is unavailable.")
         from .external_runs import list_owned_kernels
 
-        rows = list_owned_kernels(self.account_manager, account, page_size=200)
+        rows = list_owned_kernels(self.account_manager, account, page_size=100)
         current = next((row for row in rows if row["ref"] == job.kernel_id), None)
         if current is None or current["last_run_time"] != job.external_run_key:
             raise ExternalRunSupersededError(
@@ -965,10 +1351,16 @@ class KaggleRunner:
         return job
 
     def _mark_external_run_superseded(self, job: JobRecord, message: str) -> JobRecord:
-        """Mark an external record uncertain when Kaggle no longer exposes its run."""
+        """Retain an external history record without treating it as a live run."""
         previous = job.status
         job.status = JobStatus.UNKNOWN
         job.status_uncertain = True
+        job.external_run_superseded = True
+        job.status_poll_next_at = None
+        job.status_poll_error = (
+            "This external execution has been superseded by a newer run of the same Kaggle kernel. "
+            "Its historical status cannot be refreshed through Kaggle's latest-run endpoint."
+        )
         job.error_message = message
         job.last_checked_at = utc_now_iso()
         self.save_job(job)
@@ -1014,9 +1406,14 @@ class KaggleRunner:
         with self._lock, self.storage.transaction():
             jobs_doc = self.storage.load_jobs_strict()
             jobs = jobs_doc["jobs"]
+            job_records = [JobRecord.from_dict(raw) for raw in jobs]
 
-            for raw in jobs:
-                existing = JobRecord.from_dict(raw)
+            for existing in job_records:
+                # If a newer acknowledged push already replaced this same
+                # kernel version, its old UNKNOWN/RUNNING row is history, not
+                # an unresolved target reservation.
+                if self._superseded(existing, jobs=job_records):
+                    continue
                 if job.kernel_id and existing.kernel_id:
                     same_target = job.kernel_id == existing.kernel_id
                 else:
@@ -1041,12 +1438,19 @@ class KaggleRunner:
                     existing.status_uncertain
                     and existing.status not in _FINISHED
                 )
-                if strict_target and same_target and active:
+                parallel_version = bool(
+                    job.reservation_id
+                    and job.notebook_id
+                    and job.notebook_id == existing.notebook_id
+                    and job.kernel_id.casefold() == existing.kernel_id.casefold()
+                    and has_acknowledged_kernel_version(existing)
+                )
+                if strict_target and same_target and active and not parallel_version:
                     raise ValueError(
                         f"Job '{existing.id}' is {existing.status}"
                         f"{' (uncertain)' if existing.status_uncertain else ''} "
-                        "for this notebook/kernel; inspect Kaggle before "
-                        "starting another run."
+                        "for this notebook/kernel without a safe version acknowledgement; "
+                        "inspect Kaggle before starting another run."
                     )
 
             # Strict loading is intentional: corrupt confirmation state must
@@ -1096,8 +1500,6 @@ class KaggleRunner:
 
         Raises PreflightError when a check fails and options.force is off.
         """
-        account, auto_routed = self.resolve_account(options.account_id, options)
-
         # Controller-created runs must stage from the exact confirmed snapshot.
         # Validate it before inspection and before any job is registered.
         if expected_source_hash is not None:
@@ -1117,6 +1519,31 @@ class KaggleRunner:
                 )
 
         nb_info, nb_data = self.notebook_manager.inspect_notebook(options.notebook)
+        # Re-check immediately after inspection to detect changes that occurred
+        # between the initial hash verification and reading the notebook.
+        if expected_source_hash is not None:
+            if source_candidate.is_symlink() or not source_candidate.is_file():
+                raise ValueError("Confirmed source snapshot changed during inspection.")
+            if sha256_file(source_candidate) != expected_source_hash:
+                raise ValueError(
+                    "Source snapshot hash changed during notebook inspection."
+                )
+
+        cells = nb_data.get("cells") if isinstance(nb_data, dict) else None
+        has_executable_code = bool(
+            isinstance(cells, list)
+            and any(
+                isinstance(cell, dict)
+                and cell.get("cell_type") == "code"
+                and _source_text(cell).strip()
+                for cell in cells
+            )
+        )
+        account, auto_routed = self.resolve_account(
+            options.account_id,
+            options,
+            use_actual_quota=has_executable_code,
+        )
         checks = self.preflight_check(options, account, nb_data)
         if any(c["level"] == "error" for c in checks):
             raise PreflightError(checks)
@@ -1202,7 +1629,17 @@ class KaggleRunner:
                     )
                 staged_metadata_hash = sha256_file(metadata_path)
 
+            # Ensure the confirmed snapshot remained intact throughout staging.
+            if expected_source_hash is not None:
+                if source_candidate.is_symlink() or not source_candidate.is_file():
+                    raise ValueError("Confirmed source snapshot changed during staging.")
+                if sha256_file(source_candidate) != expected_source_hash:
+                    raise ValueError("Source snapshot hash changed during staging.")
+
             accelerator = config.normalize_accelerator(options.accelerator)
+            download_dir = self.outputs_dir / slug
+            if reservation_id:
+                download_dir = download_dir / job_id
 
             job = JobRecord(
                 id=job_id,
@@ -1226,7 +1663,7 @@ class KaggleRunner:
                 auto_routed=auto_routed,
                 preflight_warnings=[c["message"] for c in checks],
                 auto_download=options.auto_download,
-                download_dir=str(self.outputs_dir / slug),
+                download_dir=str(download_dir),
                 queue_item_id=queue_item_id,
                 params=dict(options.params or {}),
                 strip_outputs=options.strip_outputs,
@@ -1263,7 +1700,10 @@ class KaggleRunner:
         Push one prepared job with durable submission intent.
 
         The target lock serializes pushes for the same Kaggle account/kernel.
-        A persisted invocation marker makes retries fail closed after crashes.
+        Inside the process-wide storage transaction, account-wide accelerator
+        capacity is checked atomically with the durable invocation marker, so
+        pushes for different kernels cannot overbook the same account. A
+        persisted invocation marker makes retries fail closed after crashes.
         """
         job = self.get_job(job_id)
         if not job:
@@ -1340,14 +1780,19 @@ class KaggleRunner:
                     return job
 
                 # An unresolved push for this target fences every other job.
-                for raw in jobs:
-                    if raw.get("id") == job.id:
+                job_records = [JobRecord.from_dict(raw) for raw in jobs]
+                for existing in job_records:
+                    if existing.id == job.id:
                         continue
-                    existing = JobRecord.from_dict(raw)
                     if (
                         existing.account_id != job.account_id
                         or existing.kernel_id.casefold() != job.kernel_id.casefold()
                     ):
+                        continue
+                    # A later acknowledged/submitted version already proves
+                    # that Kaggle moved this target forward. Historical UNKNOWN
+                    # rows from the previous version must not block this push.
+                    if self._superseded(existing, jobs=job_records):
                         continue
 
                     unresolved = (
@@ -1374,6 +1819,46 @@ class KaggleRunner:
                             "starting another run."
                         )
                         job.last_log_snippet = job.error_message
+                        jobs[index] = job.to_dict()
+                        doc["jobs"] = jobs
+                        self.storage.save_jobs(doc)
+                        return job
+
+                # Capacity check and the write-ahead marker below share this
+                # process-wide storage transaction. Different kernels may
+                # hold different target locks, but they cannot both observe
+                # the same last free account slot before either reservation
+                # is persisted.
+                if accelerator_kind(job) is not None:
+                    active_slots = 0
+                    seen_external_slots: set[tuple[str, str, str]] = set()
+                    for existing in job_records:
+                        if existing.id == job.id or existing.account_id != job.account_id:
+                            continue
+                        if existing.run_origin == "external" and existing.external_run_key:
+                            external_identity = (
+                                existing.account_id,
+                                existing.kernel_id.casefold(),
+                                existing.external_run_key,
+                            )
+                            if external_identity in seen_external_slots:
+                                continue
+                            seen_external_slots.add(external_identity)
+                        if occupies_accelerator_session(existing):
+                            active_slots += 1
+                    if active_slots >= config.MAX_ACCELERATOR_SESSIONS:
+                        message = (
+                            f"Account '{account.username}' already has {active_slots} "
+                            f"active accelerator sessions (Kaggle limit: "
+                            f"{config.MAX_ACCELERATOR_SESSIONS}). This job was not "
+                            "submitted and can be retried when a session is free."
+                        )
+                        job.status = JobStatus.ERROR
+                        job.status_uncertain = False
+                        job.completed_at = utc_now_iso()
+                        job.submission_phase = "blocked_account_capacity"
+                        job.error_message = message
+                        job.last_log_snippet = message
                         jobs[index] = job.to_dict()
                         doc["jobs"] = jobs
                         self.storage.save_jobs(doc)
@@ -1577,20 +2062,47 @@ class KaggleRunner:
             raise ValueError("Staged notebook hash has changed.")
 
     def check_status(self, job_id: str) -> JobRecord:
-        """Query Kaggle for latest kernel status via `kaggle kernels status`."""
+        """Refresh a pinned internal version or a timestamp-guarded external latest run."""
         job = self.get_job(job_id)
         if not job:
             raise ValueError(f"Job '{job_id}' not found")
 
-        if job.remote_version_source == "operator_attestation":
-            # The operator attached an exact Kaggle version, but the current CLI
-            # status command addresses only the latest kernel version. Never let
-            # a newer external push overwrite the manually observed state.
-            return job
+        pinned_version: str | None = None
+        if job.run_origin != "external" and job.remote_version_source in {
+            "push_ack", "operator_attestation"
+        }:
+            try:
+                pinned_version = self._validated_kernel_version(job.remote_version_after or "")
+            except ValueError:
+                job.status_uncertain = True
+                job.status_poll_error = (
+                    "The recorded Kaggle version identity is invalid; exact-version status "
+                    "cannot be queried safely."
+                )
+                job.last_checked_at = utc_now_iso()
+                self.save_job(job)
+                return job
 
-        if job.status == JobStatus.UNKNOWN and job.status_uncertain:
+        # A later push only supersedes unpinned legacy rows. Kaggle's CLI accepts
+        # owner/kernel-slug/version for status, logs and output, so a verified old
+        # version can continue to be polled without reading the newer version.
+        if job.run_origin != "external" and pinned_version is None and self._superseded(job):
+            return self._annotate_internal_run_superseded(job)
+
+        if (
+            job.status == JobStatus.UNKNOWN
+            and job.status_uncertain
+            and not pinned_version
+            and not (
+                job.run_origin == "external"
+                and bool(job.external_run_key)
+                and not getattr(job, "external_run_superseded", False)
+            )
+        ):
             # An unacknowledged submission has no trustworthy version selector.
-            # The latest kernel status could belong to a different run.
+            # External runs have a durable lastRunTime identity and are checked below.
+            return job
+        if getattr(job, "external_run_superseded", False):
             return job
 
         account = self.account_manager.get_account(job.account_id)
@@ -1612,31 +2124,49 @@ class KaggleRunner:
                 )
                 self.save_job(job)
                 return job
-        # `kernels status` always describes the slug's NEWEST version. A finished
-        # job, or one whose slug was pushed again since, would take on the status
-        # of a different run (a DOWNLOADED job turning RUNNING, an ERROR turning
-        # COMPLETE), so neither is queried.
-        if job.status in _FINISHED or self._superseded(job):
+
+        if job.status in _FINISHED and not (
+            pinned_version and job.status_uncertain and job.status != JobStatus.DOWNLOADED
+        ):
             return job
+
+        kernel_ref = f"{job.kernel_id}/{pinned_version}" if pinned_version else job.kernel_id
+        now = utc_now_iso()
+
+        def mark_poll_failure(message: str) -> None:
+            job.status_uncertain = True
+            job.status_poll_failures = min(int(job.status_poll_failures or 0) + 1, 32)
+            delay = min(60 * (2 ** min(job.status_poll_failures - 1, 8)), 15 * 60)
+            job.status_poll_next_at = (
+                datetime.now(UTC) + timedelta(seconds=delay)
+            ).isoformat()
+            job.status_poll_error = message
+            job.last_checked_at = now
 
         try:
             proc = self.account_manager.run_kaggle(
-                account, ["kernels", "status", job.kernel_id], timeout=30,
+                account, ["kernels", "status", kernel_ref], timeout=30,
             )
-
             output = (proc.stdout or proc.stderr or "").strip()
 
-            # A failed query (network outage, 404, rate limit) says nothing
-            # about the kernel. Parsing its text for "error" used to mark live
-            # runs as ERROR, which made the scheduler re-push a running kernel.
+            # A failed query says nothing about the session. Preserve the last
+            # state and keep the accelerator reservation while the exact version
+            # remains unverified.
             if proc.returncode != 0:
                 job.last_log_snippet = f"Status check failed: {output[:300]}"
+                if pinned_version:
+                    mark_poll_failure(
+                        f"Kaggle exact-version status refresh failed for version {pinned_version}."
+                    )
+                elif job.run_origin == "external":
+                    mark_poll_failure("External run status refresh failed; retry scheduled.")
                 self.save_job(job)
                 return job
 
-            # The status endpoint describes the latest run for this kernel.
-            # Re-check identity after the request so a newer run started while
-            # the status call was in flight cannot be attributed to this job.
+            # External runs have no numeric version identity in the list CSV.
+            # Re-check lastRunTime after the latest-only query to prevent a newer
+            # run racing this request. Internal versioned runs do not need this
+            # latest-run fence because their CLI selector is explicitly pinned.
             if job.run_origin == "external":
                 try:
                     self._assert_external_run_is_latest(job)
@@ -1655,25 +2185,54 @@ class KaggleRunner:
                     return job
 
             previous = job.status
-            state = kernel_state(output, job.kernel_id)
+            state = kernel_state(output, kernel_ref)
+            if state is None and (pinned_version or job.run_origin == "external"):
+                scope = f"version {pinned_version}" if pinned_version else "external run"
+                mark_poll_failure(f"Kaggle returned an unrecognized status for {scope}.")
+            elif state is not None:
+                if pinned_version:
+                    job.status_uncertain = False
+                    job.status_observed_at = now
+                    job.status_observed_source = "kaggle_cli_pinned"
+                    job.status_observed_version = pinned_version
+                    job.status_poll_error = None
+                    job.status_poll_failures = 0
+                    job.status_poll_next_at = None
+                elif job.run_origin == "external":
+                    job.status_uncertain = False
+                    job.status_poll_error = None
+                    job.status_poll_failures = 0
+                    job.status_poll_next_at = None
+                    job.external_run_superseded = False
+                    job.error_message = None
+
             if state == JobStatus.COMPLETE:
                 job.status = JobStatus.COMPLETE
                 if not job.completed_at:
-                    job.completed_at = utc_now_iso()
+                    job.completed_at = now
+                if job.status_observed_source == "kaggle_cli_pinned":
+                    job.error_message = None
             elif state in (JobStatus.RUNNING, JobStatus.QUEUED):
                 job.status = state
+                if state == JobStatus.QUEUED and not job.queued_at:
+                    job.queued_at = now
                 if state == JobStatus.RUNNING and not job.started_at:
-                    job.started_at = utc_now_iso()
+                    job.started_at = now
+                if job.status_observed_source == "kaggle_cli_pinned":
+                    job.error_message = None
             elif state == JobStatus.ERROR:
                 job.status = JobStatus.ERROR
                 job.error_message = output
                 if not job.completed_at:
-                    job.completed_at = utc_now_iso()
+                    job.completed_at = now
             elif state == JobStatus.CANCELLED:
                 job.status = JobStatus.CANCELLED
                 if not job.completed_at:
-                    job.completed_at = utc_now_iso()
+                    job.completed_at = now
+                if job.status_observed_source == "kaggle_cli_pinned":
+                    job.error_message = None
 
+            job.last_checked_at = now
             job.last_log_snippet = output
             if job.status in _FINISHED and job.runtime_seconds is None:
                 try:
@@ -1688,8 +2247,12 @@ class KaggleRunner:
             self.save_job(job)
             self.notify_status_transition(previous, job, output=output)
 
-        except Exception as e:
-            job.last_log_snippet = f"Status check error: {e}"
+        except Exception as exc:
+            job.last_log_snippet = f"Status check error: {type(exc).__name__}"
+            if pinned_version:
+                mark_poll_failure(
+                    f"Could not refresh Kaggle version {pinned_version} status ({type(exc).__name__})."
+                )
             self.save_job(job)
 
         return job
@@ -1699,13 +2262,6 @@ class KaggleRunner:
         job = self.get_job(job_id)
         if not job:
             raise ValueError(f"Job '{job_id}' not found")
-
-        if job.remote_version_source == "operator_attestation":
-            return (
-                f"Logs are unavailable for manually reconciled version "
-                f"{job.remote_version_after}: the current Kaggle CLI logs command "
-                "addresses the latest kernel version, not a pinned version."
-            )
 
         account = self.account_manager.get_account(job.account_id)
         if not account:
@@ -1719,7 +2275,20 @@ class KaggleRunner:
             except Exception as exc:
                 return str(exc)
 
-        cmd = ["kernels", "logs", job.kernel_id]
+        kernel_ref = job.kernel_id
+        if job.run_origin != "external" and job.remote_version_source in {
+            "push_ack", "operator_attestation"
+        }:
+            version = self._validated_kernel_version(job.remote_version_after or "")
+            kernel_ref = f"{job.kernel_id}/{version}"
+        elif job.run_origin != "external" and self._superseded(job):
+            return (
+                "Logs are unavailable for this superseded legacy run: the exact "
+                "Kaggle version was not recorded, and the CLI would return logs "
+                "from a newer version instead."
+            )
+
+        cmd = ["kernels", "logs", kernel_ref]
         if follow:
             cmd.append("-f")
 
@@ -1779,11 +2348,6 @@ class KaggleRunner:
         if not job:
             raise ValueError(f"Job '{job_id}' not found")
 
-        if job.remote_version_source == "operator_attestation":
-            raise ValueError(
-                "Live logs are unavailable for a manually attested version."
-            )
-
         external = job.run_origin == "external"
         if external:
             # Kaggle's logs endpoint exposes the latest kernel run, not a
@@ -1792,11 +2356,18 @@ class KaggleRunner:
             self.verify_external_run_identity(job.id)
 
         kernel_ref = job.kernel_id
-        if not external and job.remote_version_source == "push_ack":
+        if not external and job.remote_version_source in {
+            "push_ack", "operator_attestation"
+        }:
             version = self._validated_kernel_version(
                 job.remote_version_after or ""
             )
             kernel_ref = f"{job.kernel_id}/{version}"
+        elif not external and self._superseded(job):
+            raise ValueError(
+                "Live logs are unavailable for this superseded legacy run: its exact "
+                "Kaggle version was not recorded, so the CLI could return a newer run's logs."
+            )
 
         account = self.account_manager.get_account(job.account_id)
         if not account:
@@ -1830,7 +2401,7 @@ class KaggleRunner:
         else:
             version_value = self._validated_kernel_version(version)
             if (
-                job.remote_version_source == "push_ack"
+                job.remote_version_source in {"push_ack", "operator_attestation"}
                 and job.remote_version_after != version_value
             ):
                 raise ValueError(
@@ -1955,8 +2526,14 @@ class KaggleRunner:
         remote_name: str,
         version: str | int,
         output_dir: str | Path,
+        progress_callback: Any | None = None,
     ) -> str:
-        """Download one ZIP from an exact internal version or guarded external latest run."""
+        """Download one file from an exact internal version or guarded external latest run.
+
+        With a callback, stream Kaggle CLI output and translate any progress
+        indicator it emits. The CLI does not expose a byte counter on every
+        version, so callers must not invent a percentage when it omits one.
+        """
         job = self.get_job(job_id)
         if not job:
             raise ValueError(f"Job '{job_id}' not found")
@@ -1970,7 +2547,7 @@ class KaggleRunner:
         else:
             version_value = self._validated_kernel_version(version)
             if (
-                job.remote_version_source == "push_ack"
+                job.remote_version_source in {"push_ack", "operator_attestation"}
                 and job.remote_version_after != version_value
             ):
                 raise ValueError(
@@ -1981,8 +2558,6 @@ class KaggleRunner:
         name = str(remote_name)
         if Path(name).name != name or not name or "/" in name or "\\" in name:
             raise ValueError("remote_name must be a plain file name.")
-        if not name.lower().endswith(".zip"):
-            raise ValueError("Only ZIP output files may be downloaded.")
         account = self.account_manager.get_account(job.account_id)
         if not account:
             raise ValueError(f"Account '{job.account_id}' not found")
@@ -1991,14 +2566,56 @@ class KaggleRunner:
         target_dir.mkdir(parents=True, exist_ok=True)
         kernel_ref = job.kernel_id if external else f"{job.kernel_id}/{version_value}"
         pattern = f"^{re.escape(name)}$"
-        proc = self.account_manager.run_kaggle(
-            account,
-            ["kernels", "output", kernel_ref, "-p", str(target_dir), "--file-pattern", pattern],
-            timeout=1800,
-        )
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "Kaggle CLI returned a non-zero exit code.").strip()
-            raise RuntimeError(f"Could not download {name} from {kernel_ref}: {detail}")
+        command = [
+            "kernels", "output", kernel_ref, "-p", str(target_dir),
+            "--file-pattern", pattern,
+        ]
+
+        if progress_callback is None:
+            proc = self.account_manager.run_kaggle(account, command, timeout=1800)
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "Kaggle CLI returned a non-zero exit code.").strip()
+                raise RuntimeError(f"Could not download {name} from {kernel_ref}: {detail}")
+        else:
+            # Kaggle CLI progress formats differ by version. Parse only an
+            # explicit percentage / transferred-size indicator when present.
+            progress_buffer = ""
+            output_tail = ""
+            with self.account_manager.stream_kaggle(account, command) as proc:
+                if proc.stdout is None:
+                    raise RuntimeError("Kaggle CLI download stream is unavailable.")
+                while True:
+                    chunk = proc.stdout.read(4096)
+                    if not chunk:
+                        break
+                    decoded = chunk.decode("utf-8", errors="replace")
+                    output_tail = (output_tail + decoded)[-4000:]
+                    progress_buffer = (progress_buffer + decoded)[-2000:]
+                    match = re.search(
+                        r"(?P<pct>\d{1,3}(?:\.\d+)?)%[^\r\n]*?"
+                        r"(?P<done>\d+(?:\.\d+)?)(?P<du>[KMG]?i?B|[KMG])?/"
+                        r"(?P<total>\d+(?:\.\d+)?)(?P<tu>[KMG]?i?B|[KMG])?",
+                        progress_buffer,
+                        re.IGNORECASE,
+                    )
+                    if match:
+                        def to_bytes(value: str, unit: str | None) -> int:
+                            scale = {"": 1, "B": 1, "K": 1000, "KB": 1000,
+                                     "KIB": 1024, "M": 10**6, "MB": 10**6,
+                                     "MIB": 1024**2, "G": 10**9, "GB": 10**9,
+                                     "GIB": 1024**3}
+                            return int(float(value) * scale.get((unit or "").upper(), 1))
+                        try:
+                            done = to_bytes(match.group("done"), match.group("du"))
+                            total = to_bytes(match.group("total"), match.group("tu"))
+                            progress_callback(done, total if total > 0 else None)
+                        except (TypeError, ValueError, OverflowError):
+                            pass
+                return_code = proc.wait(timeout=1800)
+            if return_code != 0:
+                detail = output_tail.strip() or "Kaggle CLI returned a non-zero exit code."
+                raise RuntimeError(f"Could not download {name} from {kernel_ref}: {detail[-1000:]}")
+
         result = target_dir / name
         if external:
             try:
@@ -2011,7 +2628,7 @@ class KaggleRunner:
                 raise
         if result.is_symlink() or not result.is_file():
             raise RuntimeError(
-                f"Kaggle CLI did not produce the requested ZIP '{name}' for {kernel_ref}."
+                f"Kaggle CLI did not produce the requested file '{name}' for {kernel_ref}."
             )
         return str(result)
 
@@ -2025,16 +2642,18 @@ class KaggleRunner:
         if not job:
             raise ValueError(f"Job '{job_id}' not found")
 
-        if job.remote_version_source == "operator_attestation":
-            raise ValueError(
-                f"Cannot download outputs for manually reconciled version "
-                f"{job.remote_version_after}: the current Kaggle CLI output command "
-                "addresses the latest kernel version, not a pinned version."
-            )
         if job.run_origin == "external":
             raise ValueError(
                 "Bulk output download is disabled for external runs. Select an exact ZIP "
                 "in the Dashboard; the latest-run timestamp is checked before and after download."
+            )
+        pinned_version = None
+        if job.remote_version_source in {"push_ack", "operator_attestation"}:
+            pinned_version = self._validated_kernel_version(job.remote_version_after or "")
+        if pinned_version is None and self._superseded(job):
+            raise ValueError(
+                "Bulk output download is latest-version only for this unpinned legacy run. "
+                "Select files through a version-pinned output manager instead."
             )
 
         account = self.account_manager.get_account(job.account_id)
@@ -2047,7 +2666,8 @@ class KaggleRunner:
         target_dir.mkdir(parents=True, exist_ok=True)
 
         proc = self.account_manager.run_kaggle(
-            account, ["kernels", "output", job.kernel_id, "-p", str(target_dir), "-o"],
+            account, ["kernels", "output", f"{job.kernel_id}/{pinned_version}" if pinned_version else job.kernel_id,
+                      "-p", str(target_dir), "-o"],
             timeout=1800,
         )
 

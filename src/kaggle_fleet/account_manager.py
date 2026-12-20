@@ -15,11 +15,12 @@ import subprocess
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any
 
 from . import config
+from .auth_probe import classify_auth_probe
 from .models import Account, utc_now_iso
 from .storage import StorageEngine
 
@@ -180,7 +181,7 @@ class AccountManager:
         if not account:
             raise ValueError(f"Account '{account_id}' not found.")
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         cached = None
 
         try:
@@ -195,7 +196,7 @@ class AccountManager:
                     cached["fetched_at"].replace("Z", "+00:00")
                 )
                 if fetched_at.tzinfo is None:
-                    fetched_at = fetched_at.replace(tzinfo=timezone.utc)
+                    fetched_at = fetched_at.replace(tzinfo=UTC)
                 age = (now - fetched_at).total_seconds()
                 if 0 <= age < self.QUOTA_CACHE_TTL_SECONDS:
                     return self._quota_response(cached, "fresh")
@@ -638,20 +639,70 @@ class AccountManager:
     # Alias for API compatibility across test runners and CLI callers
     get_process_env = get_env_for_account
 
+    @staticmethod
+    def _username_from_config_output(output: str) -> str | None:
+        for line in output.splitlines():
+            line = line.strip()
+            if line.startswith("- username:"):
+                name = line.split(":", 1)[1].strip()
+                return name if name and name.casefold() != "none" else None
+        return None
+
+    def _restore_status_after_successful_cli(
+        self, account: Account, args: list[str], proc: subprocess.CompletedProcess,
+    ) -> None:
+        """Restore a non-valid status only after a successful command and identity check.
+
+        A successful API call proves that Kaggle accepted some credentials, not
+        necessarily credentials for this account.  Verify the configured
+        username before clearing an earlier invalid/untested status.
+        """
+        current = self.get_account(account.id)
+        if not current or current.status == "valid":
+            return
+
+        identity_proc = proc if args[:2] == ["config", "view"] else None
+        if identity_proc is None:
+            try:
+                env = self.get_env_for_account(current.id)
+                try:
+                    identity_proc = subprocess.run(
+                        [config.kaggle_bin(), "config", "view"],
+                        env=env, capture_output=True, text=True, timeout=30,
+                    )
+                finally:
+                    self.pull_refreshed_credentials(current)
+            except Exception:
+                return
+
+        if identity_proc.returncode != 0:
+            return
+        output = (identity_proc.stdout or "") + "\n" + (identity_proc.stderr or "")
+        actual = self._username_from_config_output(output)
+        if not actual:
+            return
+        if actual.casefold() != current.username.casefold():
+            self.update_account(current.id, status="invalid")
+            return
+        self.update_account(current.id, status="valid")
+
     def run_kaggle(
         self,
         account: Account,
         args: list[str],
         timeout: int = 60,
     ) -> subprocess.CompletedProcess:
-        """Run a `kaggle ...` command as `account`, then persist refreshed tokens."""
+        """Run a `kaggle ...` command, persist refreshed tokens and sync verified status."""
         env = self.get_env_for_account(account.id)
         try:
-            return subprocess.run(
+            proc = subprocess.run(
                 [config.kaggle_bin(), *args], env=env, capture_output=True, text=True, timeout=timeout,
             )
         finally:
             self.pull_refreshed_credentials(account)
+        if proc.returncode == 0:
+            self._restore_status_after_successful_cli(account, args, proc)
+        return proc
 
     @contextmanager
     def stream_kaggle(
@@ -694,12 +745,7 @@ class AccountManager:
             return None, "No account specified or currently active."
         proc = self.run_kaggle(account, ["config", "view"], timeout=30)
         out = (proc.stdout or "") + (proc.stderr or "")
-        for line in out.splitlines():
-            line = line.strip()
-            if line.startswith("- username:"):
-                name = line.split(":", 1)[1].strip()
-                return (name if name and name != "None" else None), out
-        return None, out
+        return self._username_from_config_output(out), out
 
     def test_account(self, id_or_username: str | None = None) -> tuple[bool, str]:
         """Test Kaggle authentication by running `kaggle kernels list --mine`."""
@@ -733,12 +779,20 @@ class AccountManager:
                 self._touch_last_used(account.id)
                 return True, f"Authentication successful for user '{account.username}'"
             else:
-                err_msg = (proc.stderr or proc.stdout).strip()
-                self.update_account(account.id, status="invalid")
-                return False, f"Authentication failed: {err_msg}"
+                err_msg = (proc.stderr or proc.stdout or "Kaggle CLI returned a non-zero exit code.").strip()
+                state = classify_auth_probe(proc.returncode, err_msg)
+                if state == "invalid":
+                    self.update_account(account.id, status="invalid")
+                    return False, f"Authentication rejected by Kaggle: {err_msg}"
+                return False, (
+                    "Authentication could not be verified; account status was left unchanged. "
+                    f"Kaggle CLI output: {err_msg}"
+                )
         except Exception as e:
-            self.update_account(account.id, status="invalid")
-            return False, f"Validation check failed: {str(e)}"
+            return False, (
+                "Validation could not be completed; account status was left unchanged. "
+                f"{type(e).__name__}: {e}"
+            )
 
     @_locked
     def _touch_last_used(self, account_id: str) -> None:

@@ -57,7 +57,13 @@ class TestCliJson(unittest.TestCase):
         code, data = self.run_cli("account", "list", "--json")
         self.assertEqual(len(data["accounts"]), 1)
         self.assertTrue(data["accounts"][0]["active"])
-        self.assertEqual(data["accounts"][0]["usage"], {"gpu_hours": 0.0, "tpu_hours": 0.0, "active_jobs": 0})
+        self.assertEqual(data["accounts"][0]["usage"], {
+            "gpu_hours": 0.0,
+            "tpu_hours": 0.0,
+            "active_jobs": 0,
+            "active_accelerator_jobs": 0,
+            "active_unknown_hardware_jobs": 0,
+        })
 
     def test_global_flag_position_is_flexible(self):
         a = self.run_cli("--json", "--notebooks-dir", str(FIXTURE_NOTEBOOKS), "notebook", "list")

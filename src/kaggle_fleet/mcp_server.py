@@ -23,8 +23,9 @@ import json
 import os
 import sys
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable, TextIO
+from typing import Any, TextIO
 
 from . import __version__
 
@@ -211,6 +212,8 @@ def _tools() -> list[Tool]:
         argv += _opt("--priority", _int(a, "priority", -1000, 1000))
         argv += _opt("--max-chains", _int(a, "max_chains", 1, 10))
         argv += _opt("--stop-file", _str(a, "stop_file"))
+        if _bool(a, "long_run"):
+            argv.append("--long-run")
         if _bool(a, "attach_outputs"):
             argv.append("--attach-outputs")
         return argv
@@ -264,7 +267,11 @@ def _tools() -> list[Tool]:
               "max_chains": {"type": "integer", "minimum": 1, "maximum": 10,
                              "description": "Chunks for runs longer than 12 h (each is a push)"},
               "stop_file": {"type": "string",
-                            "description": "With max_chains: stop once a chunk writes this file"}},
+                            "description": "With max_chains: stop once a chunk writes this file"},
+              "long_run": {"type": "boolean",
+                           "description": "Enable manifest-gated checkpoint resume across segments. "
+                                          "Requires CLI-backed output downloads; MCP ZIP-only output "
+                                          "retrieval is not supported by this MVP."}},
              queue_args, ["notebook"], read_only=False),
         Tool("list_queue", "List the queue",
              "Queue items with state, job id and last error, plus whether a worker is running.",

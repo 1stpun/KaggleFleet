@@ -15,7 +15,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -48,7 +48,7 @@ def code_cell(src: str, outputs: list | None = None) -> dict:
 
 class Phase1Base(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="kf_phase1_"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="kf_phase1_")).resolve()
         self.nb_dir = self.tmp / "nbs"
         self.nb_dir.mkdir()
         self.write_nb("train.ipynb", notebook([code_cell("print('hi')")]))
@@ -76,7 +76,7 @@ class Phase1Base(unittest.TestCase):
 
     def add_job(self, account, status=JobStatus.RUNNING, hours=0.0, accelerator="NvidiaTeslaT4",
                 runtime=None, output_dir=None, slug="job"):
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         job = JobRecord(
             id=f"job_{account.username}_{slug}_{len(self.runner.list_jobs(limit=1000))}",
             account_id=account.id, username=account.username, kernel_slug=slug,
@@ -92,9 +92,85 @@ class Phase1Base(unittest.TestCase):
 
 
 class TestAutoRouting(Phase1Base):
+    def setUp(self):
+        super().setUp()
+        self._quota_patch = patch.object(
+            self.mgr,
+            "get_actual_quota",
+            return_value={"status": "unavailable", "resources": {}},
+        )
+        self._quota_patch.start()
+        self.addCleanup(self._quota_patch.stop)
+
+    @staticmethod
+    def _fresh_gpu_quota(remaining: float) -> dict:
+        return {
+            "status": "fresh",
+            "resources": {
+                "GPU": {
+                    "remaining_hours": remaining,
+                    "used_hours": 30.0 - remaining,
+                    "total_hours": 30.0,
+                }
+            },
+        }
+
     def test_picks_valid_account_with_most_quota_left(self):
         self.add_job(self.alice, status=JobStatus.COMPLETE, hours=5)
         self.assertEqual(self.runner.select_best_account().id, self.bob.id)
+
+    def test_auto_routing_prefers_fresh_kaggle_quota_over_fleet_estimate(self):
+        # Fleet estimates favor Bob (25 h vs Alice's 10 h), but fresh Kaggle
+        # snapshots establish that Alice actually has more quota remaining.
+        self.add_job(self.alice, status=JobStatus.COMPLETE, hours=20)
+        self.add_job(self.bob, status=JobStatus.COMPLETE, hours=5)
+        snapshots = {
+            self.alice.id: self._fresh_gpu_quota(20.0),
+            self.bob.id: self._fresh_gpu_quota(1.0),
+        }
+        with patch.object(
+            self.mgr, "get_actual_quota", side_effect=lambda account_id: snapshots[account_id]
+        ) as get_quota:
+            selected = self.runner.select_best_account(RunOptions(notebook="train.ipynb"))
+        self.assertEqual(selected.id, self.alice.id)
+        self.assertEqual(get_quota.call_count, 2)
+
+    def test_auto_routing_skips_account_with_fresh_zero_remaining_quota(self):
+        snapshots = {
+            self.alice.id: self._fresh_gpu_quota(0.0),
+            self.bob.id: self._fresh_gpu_quota(8.0),
+        }
+        with patch.object(
+            self.mgr, "get_actual_quota", side_effect=lambda account_id: snapshots[account_id]
+        ):
+            selected = self.runner.select_best_account(RunOptions(notebook="train.ipynb"))
+        self.assertEqual(selected.id, self.bob.id)
+
+    def test_auto_routing_raises_quota_error_when_all_capacity_eligible_accounts_exhausted(self):
+        exhausted = {self.alice.id: self._fresh_gpu_quota(0.0),
+                     self.bob.id: self._fresh_gpu_quota(0.0)}
+        with patch.object(
+            self.mgr, "get_actual_quota", side_effect=lambda account_id: exhausted[account_id]
+        ):
+            with self.assertRaisesRegex(ValueError, "no remaining GPU quota"):
+                self.runner.select_best_account(RunOptions(notebook="train.ipynb"))
+
+    def test_stale_quota_does_not_exclude_account_from_auto_routing(self):
+        self.add_job(self.alice, status=JobStatus.COMPLETE, hours=20)
+        snapshots = {
+            self.alice.id: {
+                "status": "stale",
+                "resources": {"GPU": {"remaining_hours": 0.0}},
+            },
+            self.bob.id: {"status": "unavailable", "resources": {}},
+        }
+        with patch.object(
+            self.mgr, "get_actual_quota", side_effect=lambda account_id: snapshots[account_id]
+        ):
+            selected = self.runner.select_best_account(RunOptions(notebook="train.ipynb"))
+        # Stale quota must not hard-exclude Alice; with estimates used only as
+        # a fallback, Bob has the better estimated remaining allowance.
+        self.assertEqual(selected.id, self.bob.id)
 
     def test_skips_invalid_and_busy_accounts(self):
         self.mgr.update_account(self.bob.id, status="invalid")
@@ -119,9 +195,41 @@ class TestAutoRouting(Phase1Base):
         self.add_job(self.alice, status=JobStatus.COMPLETE, hours=10)              # 50 h left vs 30
         self.assertEqual(self.runner.select_best_account().id, self.alice.id)
 
+    def test_auto_routing_prefers_account_without_unknown_external_hardware(self):
+        uncertain = JobRecord(
+            id="external-unknown-bob",
+            account_id=self.bob.id,
+            username=self.bob.username,
+            kernel_slug="unknown-demo",
+            kernel_id=f"{self.bob.username}/unknown-demo",
+            title="Unknown external run",
+            notebook_path=f"{self.bob.username}/unknown-demo",
+            staging_path="",
+            accelerator="Unknown",
+            enable_gpu=False,
+            status=JobStatus.RUNNING,
+            run_origin="external",
+            external_run_key="2026-12-19T10:00:00+00:00",
+        )
+        self.runner.save_job(uncertain)
+
+        self.assertEqual(
+            self.runner.select_best_account(RunOptions(notebook="train.ipynb")).id,
+            self.alice.id,
+        )
+
     def test_unknown_account_is_an_error_not_a_fallback(self):
         with self.assertRaises(ValueError):
             self.runner.submit_job(RunOptions(notebook="train.ipynb", account_id="mallory"))
+
+    def test_auto_submit_with_empty_notebook_does_not_query_kaggle_quota(self):
+        with patch.object(self.mgr, "get_actual_quota") as get_quota:
+            with self.assertRaises(PreflightError) as ctx:
+                self.runner.submit_job(
+                    RunOptions(notebook="empty.ipynb", account_id="auto")
+                )
+        self.assertIn("no_code", {item["code"] for item in ctx.exception.checks})
+        get_quota.assert_not_called()
 
     @patch("subprocess.run", return_value=PUSH_OK)
     def test_submit_with_auto_records_choice(self, _run):
@@ -156,16 +264,75 @@ class TestPreflight(Phase1Base):
         cpu = RunOptions(notebook="train.ipynb", accelerator="None", enable_gpu=False)
         self.assertEqual(self.runner.preflight_check(cpu, self.alice), [])
 
-    def test_quota_low_and_exhausted(self):
-        self.add_job(self.alice, status=JobStatus.COMPLETE, hours=11.5, runtime=11.5 * 3600)
-        self.add_job(self.alice, status=JobStatus.COMPLETE, hours=11.5, runtime=11.5 * 3600, slug="b")
-        self.add_job(self.alice, status=JobStatus.COMPLETE, hours=5.5, runtime=5.5 * 3600, slug="c")
+    def test_unknown_external_hardware_warns_but_does_not_false_block_gpu(self):
+        for index in range(2):
+            self.runner.save_job(JobRecord(
+                id=f"external-unknown-{index}",
+                account_id=self.alice.id,
+                username=self.alice.username,
+                kernel_slug=f"unknown-demo-{index}",
+                kernel_id=f"{self.alice.username}/unknown-demo-{index}",
+                title="Unknown external run",
+                notebook_path=f"{self.alice.username}/unknown-demo-{index}",
+                staging_path="",
+                accelerator="Unknown",
+                enable_gpu=False,
+                status=JobStatus.RUNNING,
+                run_origin="external",
+                external_run_key=f"2026-12-19T10:0{index}:00+00:00",
+            ))
+
+        checks = self.runner.preflight_check(RunOptions(notebook="train.ipynb"), self.alice)
+        codes = self.codes(checks)
+        self.assertNotIn("account_busy", codes)
+        self.assertEqual(codes.get("accelerator_hardware_unknown"), "warning")
+        usage = self.runner.gpu_usage_by_account()[self.alice.id]
+        self.assertEqual(usage["active_accelerator_jobs"], 0)
+        self.assertEqual(usage["active_unknown_hardware_jobs"], 2)
+
+    def test_quota_low_and_estimate_over_quota_are_warnings(self):
         opts = RunOptions(notebook="train.ipynb")
-        self.assertEqual(self.codes(self.runner.preflight_check(opts, self.alice)),
-                         {"quota_low": "warning"})
-        self.add_job(self.alice, status=JobStatus.COMPLETE, hours=2, runtime=2 * 3600, slug="d")
-        self.assertEqual(self.codes(self.runner.preflight_check(opts, self.alice)),
-                         {"quota_exhausted": "error"})
+        unavailable_snapshot = {
+            "source": "kaggle",
+            "status": "unavailable",
+            "resources": {},
+        }
+        usage_28_5h = {
+            self.alice.id: {
+                "gpu_hours": 28.5,
+                "tpu_hours": 0.0,
+                "active_jobs": 0,
+                "active_accelerator_jobs": 0,
+            }
+        }
+        usage_30_5h = {
+            self.alice.id: {
+                "gpu_hours": 30.5,
+                "tpu_hours": 0.0,
+                "active_jobs": 0,
+                "active_accelerator_jobs": 0,
+            }
+        }
+
+        # Freeze quota inputs: this test verifies preflight policy, not the
+        # wall-clock weekly reset boundary or runtime-window accounting.
+        with patch.object(
+            self.mgr, "get_actual_quota", return_value=unavailable_snapshot
+        ), patch.object(
+            self.runner,
+            "gpu_usage_by_account",
+            side_effect=[usage_28_5h, usage_30_5h],
+        ):
+            low = self.runner.preflight_check(opts, self.alice)
+            self.assertEqual(self.codes(low), {"quota_low": "warning"})
+
+            over_estimate = self.runner.preflight_check(opts, self.alice)
+            self.assertEqual(
+                self.codes(over_estimate), {"quota_unverified": "warning"}
+            )
+            self.assertNotIn(
+                "quota_exhausted", {item["code"] for item in over_estimate}
+            )
 
     def test_invalid_account_is_blocked(self):
         acc = self.mgr.update_account(self.alice.id, status="invalid")
@@ -752,11 +919,11 @@ class TestUsageReport(Phase1Base):
         self.assertIn("&lt;script&gt;", html)
 
     def test_since_parsing(self):
-        now = datetime(2026, 11, 25, 12, tzinfo=timezone.utc)
+        now = datetime(2026, 11, 25, 12, tzinfo=UTC)
         self.assertIsNone(parse_since("all", now))
         self.assertEqual(parse_since("7d", now), now - timedelta(days=7))
-        self.assertEqual(parse_since("2026-11-01", now), datetime(2026, 11, 1, tzinfo=timezone.utc))
-        self.assertEqual(parse_since(None, now), datetime(2026, 11, 21, tzinfo=timezone.utc))
+        self.assertEqual(parse_since("2026-11-01", now), datetime(2026, 11, 1, tzinfo=UTC))
+        self.assertEqual(parse_since(None, now), datetime(2026, 11, 21, tzinfo=UTC))
         with self.assertRaises(ValueError):
             parse_since("last tuesday", now)
 

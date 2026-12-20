@@ -6,12 +6,17 @@ scripts. For automation, the CLI with `--json` is usually simpler (see [`AGENTS.
 **Access rules.** Requests must arrive with a `Host` header naming the server (`127.0.0.1`, `localhost`,
 `::1`, the bind address, or a name added with `--allow-host`). Requests that carry an `Origin` header must be
 same-origin. `POST` bodies must be `Content-Type: application/json`. There is no CORS support and no
-authentication, so keep the server on loopback.
+built-in user authentication, so keep the server on loopback. Non-loopback binds are refused by
+default; bypassing that guard requires the explicit `--allow-unauthenticated-expose` flag and an
+independent private-network access-control layer. `--allow-host` only validates Host headers; it is
+not authentication. For Tailscale, keep KaggleFleet bound to `127.0.0.1` and use Tailscale Serve.
 
 Responses are JSON, except the live log stream (`text/event-stream`) and `format=html` reports. Errors look like `{"error": "..."}` with a 4xx or 5xx status.
 Account objects never include credentials: `credentials` is always `{}`.
 
 ## Status
+
+For internally submitted runs with a push-acknowledged or operator-attested numeric version, KaggleFleet polls and reads logs/output through Kaggle CLI's exact selector `owner/kernel-slug/version`. This permits historical version status, logs and output reads without attributing a newer version's data to an older job. The CLI `delete` command is kernel-wide, so stop/delete remains blocked for superseded/older pinned versions.
 
 | Method | Path | Description |
 |---|---|---|
@@ -52,20 +57,7 @@ The Experiment Controller uses a two-step flow. `POST /api/runs` is disabled (41
 | GET | `/api/confirmations/recovery-required` | | Ambiguous submissions and orphaned reservations requiring operator review; tokens are redacted |
 | POST | `/api/confirmations/:id/confirm` | `{"token": "..."}` | Consume the confirmation and submit once |
 | POST | `/api/confirmations/:id/cancel` | `{}` | Cancel an unconsumed pending confirmation |
-| POST | `/api/confirmations/:id/reconcile` | See below | Manually resolve an ambiguous outcome; this never submits a run |
-
-The `/api/preflight` body uses the `RunOptions` fields: `notebook`, `account_id`,
-`title`, optional `slug`, `accelerator`, accelerator/network flags, source lists,
-`params`, and optional `version_label`. `title` names the Kaggle kernel;
-`slug` is normally generated from it. `version_label` is a KaggleFleet-local
-display label of at most 50 characters. It is persisted with the Job and shown
-in Jobs/notifications, but it is not sent to Kaggle and does not set Kaggle.com's
-official Version Name. See [Version Labels](version-labels.md).
-
-**Visibility warning:** Save & Run All submissions created through KaggleFleet
-are configured as Public on Kaggle. Do not submit credentials, API keys, private
-datasets, confidential code or sensitive outputs.
-
+| POST | `/api/confirmations/:id/reconcile` | See below | Manually record a no-submit, ambiguous-submit, or push-acknowledged status outcome; this never submits a run |
 
 A `202` response from `confirm` means the result is uncertain. Do not retry. Inspect the exact kernel's Kaggle version history. If no run was created, the operator can send:
 
@@ -91,34 +83,61 @@ If a run exists, it can be attached to the local UNKNOWN job only after the oper
 
 `remote_version_id` must be the numeric Kaggle version ID. `observed_status` must be `SUBMITTED`, `QUEUED`, `RUNNING`, `COMPLETE`, `ERROR` or `CANCELLED`. The local job must be linked to the same confirmation, account, notebook and kernel. A different version cannot later be attached to that job. Repeated attestation may update the observed state for the same version while the job is non-terminal; terminal states cannot be moved backwards.
 
-This submitted resolution is an operator attestation, not an automated Kaggle verification. Because the current CLI status, logs, output and delete commands address the latest kernel version rather than a pinned version, those operations remain disabled for operator-attested jobs. The exact version ID and evidence note are retained in the confirmation history. An orphaned confirmation without a local job record cannot be resolved as submitted; keep its target blocked and investigate/restore local job storage.
+This submitted resolution is an operator attestation, not an automated Kaggle verification. After the exact numeric version is attached, Kaggle CLI status, logs and output commands use `owner/kernel-slug/version`, so those reads are version-specific. Stop/delete remains disabled because Kaggle deletion removes the entire kernel rather than one version. The exact version ID and evidence note are retained in the confirmation history. An orphaned confirmation without a local job record cannot be resolved as submitted; keep its target blocked and investigate/restore local job storage.
+
+A third resolution is available when the original push was already acknowledged but a later status poll became `UNKNOWN`:
+
+```json
+{
+  "resolution": "acknowledged_status",
+  "acknowledgement": "I_VERIFIED_THIS_EXACT_KERNEL_VERSION_ON_KAGGLE",
+  "remote_version_id": "7",
+  "observed_status": "QUEUED",
+  "note": "Verified the same push-acknowledged version on Kaggle; it is queued."
+}
+```
+
+This path is restricted to a consumed confirmation with `outcome_uncertain=false` and a linked job whose status is `UNKNOWN`, `status_uncertain=true`, `submission_phase=acknowledged`, and `remote_version_source=push_ack`. The supplied version ID must exactly equal the existing push acknowledgement; it cannot be changed. The operation preserves `push_ack` and records a separate status-observation history. A terminal observed status (`COMPLETE`, `ERROR` or `CANCELLED`) stops counting as an active accelerator session; a non-terminal status (`SUBMITTED`, `QUEUED` or `RUNNING`) continues to reserve a session. The consumed confirmation remains single-use and is never reset. It must not be used to claim that a run was submitted when no push acknowledgement exists.
 
 ## Runs
 
 | Method | Path | Body / query | Description |
 |---|---|---|---|
-| GET | `/api/runs` | `?limit=50&account=<id>` | Internal and discovered external jobs, newest first |
+| GET | `/api/runs` | `?limit=50&offset=0&account=ACCOUNT_ID&status=QUEUED,RUNNING&q=term` | Paginated internal and discovered external jobs, newest first. `limit` is clamped to 1–500 (default 50); `offset` defaults to 0; `account` filters by account ID; `status` accepts comma-separated or repeated values; `q` performs a case-insensitive search. Response includes `jobs`, `total`, `offset`, `limit`, and per-status `counts`. |
 | POST | `/api/runs` | | Disabled (410); use the confirmed Save & Run All flow above |
 | GET | `/api/runs/:id` | `?refresh=1` | One job. Submitted, queued or running jobs are refreshed from Kaggle automatically. |
 | GET | `/api/runs/:id/logs` | | Kernel logs: raw `logs`, plain `text` and parsed `progress` |
 | GET | `/api/runs/:id/logs/stream` | | Live logs as Server-Sent Events (see below) |
 | GET | `/api/runs/:id/monitor` | | Poll through the injected status provider and return an uncertainty-aware snapshot |
 | GET | `/api/runs/:id/outputs` | Internal: `?version=<positive integer>`; external: omit `version` | List files for the exact internal version or the guarded latest external run |
-| POST | `/api/runs/:id/download-zip` | `{"zip": "metrics.zip", "destination": "...", "version"?, "overwrite"?}` | Download one selected ZIP; never extracts it or downloads checkpoints |
-| POST | `/api/runs/:id/download` | `{output_path?}` | Disabled (410); use `/outputs` then `/download-zip` |
+| POST | `/api/runs/:id/download-zip` | `{"zip": "metrics.zip", "destination": "...", "version"?, "overwrite"?}` or `{"zips": ["metrics.zip"], ...}` | Legacy synchronous ZIP-only download; never extracts archives or downloads checkpoints |
+| POST | `/api/runs/:id/download` | `{"files": ["metrics.json", "history.csv"], "destination": "...", "version"?, "overwrite"?}` | Start a background download task; returns `202` with `task.id` |
+| GET | `/api/downloads/:task_id` | | Read task status, current file, transferred bytes, percentage when available, and final result |
 | POST | `/api/runs/:id/stop` | `{confirm: true, save_outputs?}` | Stop an internal run by **deleting its kernel** on Kaggle; external runs return `409` |
 | GET | `/api/runs/:id/files` | `?path=rel/path` | Without `path`: the downloaded files. With it: a preview |
 | GET | `/api/runs/:id/report` | `?format=json\|md\|html` | Run report (`html` is a standalone page) |
 
-**Monitor and ZIP outputs.** `GET /api/runs/:id/monitor` uses the injected monitor provider. The normal
+The Jobs Dashboard currently requests `limit=100` and exposes account and status filters, auto-refresh, and manual refresh. It does not expose the API's `offset` page navigation or `q` search control.
+
+**Monitor and output downloads.** `GET /api/runs/:id/monitor` uses the injected monitor provider. The normal
 server remains CLI-backed unless a programmatic caller supplies an account-routed provider. Internal runs
 require a positive exact version (recorded by push acknowledgement or explicitly selected for outputs).
 Discovered external runs use their `lastRunTime` identity and the account-isolated CLI's latest-run
 output listing; omit `version` for them. `GET /api/runs` includes `run_origin` (`kagglefleet` or `external`)
-and, for external jobs, `external_run_key`. `POST /api/runs/:id/download-zip` downloads one chosen `.zip`
-without extracting it and refuses silent overwrite. `POST /api/runs/:id/download` returns `410` so the
-REST API cannot trigger a bulk output fetch. This does not disable the existing CLI/queue auto-download
-behavior for eligible internal runs.
+and, for external jobs, `external_run_key`. `POST /api/runs/:id/download` accepts a non-empty `files` array
+of names returned by the exact-version output listing, then downloads the selected files independently in
+a background task. The server returns `202` with a task ID; poll `GET /api/downloads/:task_id` for the
+current file, transferred bytes, and percentage only when the backend reports enough data. The task ends
+as `complete`, `partial`, or `failed`. Task snapshots currently live in process memory: a service restart
+can make an existing task ID unavailable (404), and an interrupted transfer is not resumed. Avoid
+restarting KaggleFleet while output downloads are running; persistent task recovery is not part of this API
+contract yet. Existing files are not overwritten unless `overwrite=true`; ZIPs
+are saved as-is and never extracted. Checkpoint extensions (`.pt`, `.pth`, `.ckpt`, `.bin`) remain excluded.
+Both API download endpoints constrain caller-supplied destinations to `runner.outputs_dir`: relative paths
+are resolved beneath that root, absolute paths are accepted only when beneath it, and symlink components
+are rejected before the Kaggle transfer begins. `POST /api/runs/:id/download-zip` remains as a synchronous
+ZIP-only compatibility endpoint. This does not disable the existing CLI/queue auto-download behavior for
+eligible internal runs.
 
 **Stopping a run.** Kaggle has no public cancel call, so `POST /api/runs/:id/stop` deletes an internal
 run's kernel on Kaggle, with its earlier versions and their outputs. The body must contain `"confirm": true`
@@ -179,13 +198,19 @@ has a free session. See the README's "Queue and background worker" section for t
   "attach_outputs": true,        // attach dependencies' outputs; runs on their account
   "bridge_outputs": false,       // allow another account: copy outputs there as a private dataset
   "params": {"lr": 0.0003},
-  "max_chains": 3,               // chunks for a run longer than 12 h
-  "stop_file": "DONE"
+  "max_chains": 3,               // maximum number of chained segments
+  "long_run": true               // manifest-gated checkpoint resume; do not combine with stop_file/max_runtime
 }
 ```
 
 It returns `201 {"success": true, "item": {...}}`. Notebook preflight failures return `409` with
 `preflight`, an unknown notebook `404`, and an unknown account or dependency `400`.
+
+`long_run: true` opts into the manifest-gated Long-Run protocol and requires `max_chains >= 2`, automatic
+output downloads, and no `max_runtime_hours` or `stop_file`. The notebook must implement
+`kagglefleet.longrun.v1`; arbitrary notebooks are not auto-detected. The current implementation requires
+a CLI-backed account because MCP output retrieval does not assemble, extract, or validate the complete checkpoint bundle.
+See [`LONG_RUN.md`](LONG_RUN.md) for the protocol and the live-Kaggle validation gate.
 
 ## Sweeps
 

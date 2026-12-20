@@ -249,10 +249,7 @@ class TestServerE2EVerification(unittest.TestCase):
         self.assertIn("job", body)
 
         job_id = body["job"]["id"]
-        self.assertTrue(
-            body["job"]["kernel_slug"].startswith("00-data-prep-r"),
-            body["job"]["kernel_slug"],
-        )
+        self.assertEqual(body["job"]["kernel_slug"], "00-data-prep")
         self.assertTrue(Path(body["job"]["staging_path"]).is_dir())
 
         status, body, _ = self._request("/api/runs")

@@ -48,12 +48,18 @@ _LOG_STREAM_PATH = re.compile(r"^/api/runs/([^/]+)/logs/stream$")
 _FINISHED = (JobStatus.COMPLETE, JobStatus.DOWNLOADED, JobStatus.ERROR, JobStatus.CANCELLED, JobStatus.UNKNOWN)
 
 
+class UnsafeDashboardBindError(ValueError):
+    """Raised when a non-loopback Dashboard bind lacks an explicit opt-in."""
+
+
 class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
     """Handles HTTP requests for KaggleFleet REST API and Static UI."""
 
     # Injected by KaggleFleetServer
     dispatcher: ApiDispatcher
     allowed_hosts: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+    require_tailscale_identity: bool = False
+    allowed_tailscale_users: frozenset[str] = frozenset()
     # Live log streams (SSE). Each open stream fetches logs from Kaggle every
     # `log_stream_interval` seconds, so both the rate and the count are capped.
     log_stream_interval: float = 15.0
@@ -175,8 +181,36 @@ class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
             return None
         return content_length
 
+    def _tailscale_identity_allowed(self) -> bool:
+        """Require a Serve-injected Tailscale identity when configured.
+
+        This is intended for a loopback-only backend behind Tailscale Serve.
+        Serve strips client-supplied identity headers before adding its own;
+        direct remote access is prevented by keeping the backend on loopback.
+        """
+        required = bool(self.require_tailscale_identity or self.allowed_tailscale_users)
+        if not required:
+            return True
+        login_values = self.headers.get_all("Tailscale-User-Login", [])
+        login = str(login_values[0] if len(login_values) == 1 else "").strip()
+        if (
+            not login
+            or len(login) > 320
+            or any(character.isspace() or ord(character) < 32 for character in login)
+        ):
+            self.close_connection = True
+            self._send_json(403, {"error": "Forbidden: a single valid Tailscale identity is required"})
+            return False
+        if self.allowed_tailscale_users and login.casefold() not in self.allowed_tailscale_users:
+            self.close_connection = True
+            self._send_json(403, {"error": "Forbidden: Tailscale user is not allowed"})
+            return False
+        return True
+
     def _api_request_allowed(self, method: str) -> bool:
-        """Reject cross-site and DNS-rebinding requests. Sends the error itself."""
+        """Reject cross-site, DNS-rebinding, and unauthorized identity requests."""
+        if not self._tailscale_identity_allowed():
+            return False
         host_header = self.headers.get("Host", "")
         hostname = self._hostname(host_header)
         # This allowlist is always enforced. Wildcard binding changes which
@@ -238,7 +272,10 @@ class KaggleFleetRequestHandler(BaseHTTPRequestHandler):
             self._send_json(status_code, response_data)
             return
 
-        # Check Static assets
+        # Static files and the single-page application are gated too; otherwise
+        # an unauthenticated caller could load the UI even when API access is denied.
+        if not self._tailscale_identity_allowed():
+            return
         self._serve_static(path)
 
     def do_POST(self) -> None:
@@ -696,6 +733,10 @@ class KaggleFleetServer:
         status_provider: MonitorStatusProvider | None = None,
         skip_auto_download_account_ids: tuple[str, ...] = (),
         discover_external_runs: bool = False,
+        session_controllers: dict[str, Any] | None = None,
+        allow_unauthenticated_expose: bool = False,
+        require_tailscale_identity: bool = False,
+        allowed_tailscale_users: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -714,6 +755,37 @@ class KaggleFleetServer:
             self.runner.notifier = get_notifier(self.storage.base_dir / "notifications.json")
 
         self.is_exposed = host not in ("127.0.0.1", "localhost", "::1")
+        raw_tailscale_users = tuple(allowed_tailscale_users or ())
+        if any(
+            not isinstance(value, str)
+            or not value.strip()
+            or len(value.strip()) > 320
+            or any(character.isspace() or ord(character) < 32 for character in value.strip())
+            for value in raw_tailscale_users
+        ):
+            raise ValueError("Tailscale user identities must be non-empty login strings without whitespace.")
+        normalized_user_list = [value.strip().casefold() for value in raw_tailscale_users]
+        normalized_tailscale_users = frozenset(normalized_user_list)
+        if len(normalized_tailscale_users) != len(normalized_user_list):
+            raise ValueError("Tailscale user allowlist contains duplicate identities.")
+        if normalized_tailscale_users:
+            require_tailscale_identity = True
+        if require_tailscale_identity and self.is_exposed:
+            raise UnsafeDashboardBindError(
+                "Tailscale identity verification requires a loopback backend; "
+                "do not trust proxy identity headers on a non-loopback listener."
+            )
+        self.require_tailscale_identity = bool(require_tailscale_identity)
+        self.allowed_tailscale_users = normalized_tailscale_users
+        if self.is_exposed and not allow_unauthenticated_expose:
+            raise UnsafeDashboardBindError(
+                "Refusing to bind KaggleFleet Dashboard to a non-loopback address: "
+                "the Dashboard has no built-in user authentication. Keep the server "
+                "on 127.0.0.1 and use a trusted private reverse proxy (for example, "
+                "Tailscale Serve), or explicitly pass "
+                "--allow-unauthenticated-expose only on a network protected by an "
+                "independent access-control layer. --allow-host is not authentication."
+            )
         self.dispatcher = ApiDispatcher(
             account_manager=self.account_manager,
             notebook_manager=self.notebook_manager,
@@ -722,6 +794,9 @@ class KaggleFleetServer:
             allow_command_config=not self.is_exposed,
             output_adapter=output_adapter,
             status_provider=status_provider,
+            # Restart is enabled only after this server proves it owns the worker.
+            # A separate generic worker would not have the MCP cancellation client.
+            session_controllers=None,
         )
 
         # Create handler class with injected dispatcher
@@ -745,6 +820,8 @@ class KaggleFleetServer:
                 )
             hosts.add(authority[0])
         Handler.allowed_hosts = frozenset(hosts)
+        Handler.require_tailscale_identity = self.require_tailscale_identity
+        Handler.allowed_tailscale_users = self.allowed_tailscale_users
         Handler.log_streams = threading.BoundedSemaphore(4)
 
         from ..telegram_control import TelegramControlBot
@@ -780,10 +857,12 @@ class KaggleFleetServer:
                 status_provider=status_provider,
                 skip_auto_download_account_ids=skip_auto_download_account_ids,
                 discover_external_runs=discover_external_runs,
+                session_controllers=session_controllers,
             )
             try:
                 worker.start_background()
                 self.worker, self.worker_note = worker, "running in this server"
+                self.dispatcher.restarter.session_controllers = dict(session_controllers or {})
             except WorkerBusyError:
                 self.worker_note = "a separate `kfleet worker` is handling runs"
 
@@ -847,6 +926,10 @@ def run_server(
     runner: KaggleRunner | None = None,
     storage: StorageEngine | None = None,
     discover_external_runs: bool = False,
+    session_controllers: dict[str, Any] | None = None,
+    allow_unauthenticated_expose: bool = False,
+    require_tailscale_identity: bool = False,
+    allowed_tailscale_users: list[str] | tuple[str, ...] | None = None,
 ) -> int:
     """CLI runner helper for serving the web dashboard."""
     server = KaggleFleetServer(
@@ -864,6 +947,10 @@ def run_server(
         runner=runner,
         storage=storage,
         discover_external_runs=discover_external_runs,
+        session_controllers=session_controllers,
+        allow_unauthenticated_expose=allow_unauthenticated_expose,
+        require_tailscale_identity=require_tailscale_identity,
+        allowed_tailscale_users=allowed_tailscale_users,
     )
     shown_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     url = f"http://{shown_host}:{server.server_port}"
@@ -871,6 +958,14 @@ def run_server(
     print(f" Notebooks: {server.notebook_manager.notebooks_dir}")
     print(f" Outputs:   {server.runner.outputs_dir}")
     print(f" Worker:    {server.worker_note}")
+    if server.require_tailscale_identity:
+        if server.allowed_tailscale_users:
+            print(
+                " Tailscale Serve identity required; "
+                f"{len(server.allowed_tailscale_users)} login(s) allowlisted."
+            )
+        else:
+            print(" Tailscale Serve identity required for Dashboard and API requests.")
     if server.is_exposed:
         print("\n WARNING: the panel has no authentication and is listening on a non-loopback")
         print(" address. Anyone who can reach this port can use every configured Kaggle")

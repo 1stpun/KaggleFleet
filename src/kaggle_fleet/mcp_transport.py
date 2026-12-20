@@ -1,8 +1,9 @@
 """Minimal authenticated MCP Streamable HTTP client for Kaggle.
 
-The transport is intentionally limited to request/response calls used by the
-read-only Kaggle adapter. It does not expose generic arbitrary URL fetching,
-server-initiated subscriptions, or Kaggle write tools.
+The transport is intentionally limited to the read-only Kaggle tools used by
+the adapter plus one narrowly scoped exact-session cancellation tool. It does
+not expose generic arbitrary URL fetching, server-initiated subscriptions, or
+other Kaggle write tools.
 
 The bearer token is accepted only in memory, is never persisted, and is never
 included in string representations or exception messages.
@@ -60,6 +61,7 @@ class MCPHTTPTransport:
         "list_notebook_session_output",
         "download_notebook_output",
     })
+    ALLOWED_TOOLS = READ_ONLY_TOOLS
 
     def __init__(
         self,
@@ -393,10 +395,11 @@ class MCPHTTPTransport:
         name: str,
         arguments: dict[str, Any],
     ) -> Mapping[str, Any]:
-        """Call one allow-listed read-only Kaggle MCP tool.
+        """Call one allow-listed Kaggle MCP tool.
 
-        A stale stateful session is reinitialized once. The original
-        read-only tool request is then retried once with a fresh JSON-RPC ID.
+        Only read-only Kaggle MCP tools are permitted by this transport.
+        A stale stateful session is reinitialized once and the same request is
+        retried with a fresh JSON-RPC ID.
         """
         tool_name = str(name or "").strip()
 
@@ -405,9 +408,9 @@ class MCPHTTPTransport:
                 "A tool name and an arguments object are required."
             )
 
-        if tool_name not in self.READ_ONLY_TOOLS:
+        if tool_name not in self.ALLOWED_TOOLS:
             raise ValueError(
-                "The MCP transport only permits allow-listed read-only Kaggle tools."
+                "The MCP transport permits read-only tools only."
             )
 
         with self._lock:

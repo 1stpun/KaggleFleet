@@ -11,10 +11,13 @@ from unittest.mock import patch
 
 from kaggle_fleet.account_manager import AccountManager
 from kaggle_fleet.kaggle_runner import KaggleRunner
+from kaggle_fleet.kaggle_mcp import MCPVersionError
 from kaggle_fleet.models import JobRecord, JobStatus
 from kaggle_fleet.monitor import AccountRoutedStatusProvider, LiveMonitor, MCPStatusProvider, RunnerStatusProvider
 from kaggle_fleet.notebook_manager import NotebookManager
-from kaggle_fleet.output_manager import OutputError, RemoteOutput, ZipOutputManager
+from kaggle_fleet.output_manager import (
+    OutputDownloadTaskManager, OutputError, RemoteOutput, ZipOutputManager,
+)
 from kaggle_fleet.storage import StorageEngine
 
 class _Base(unittest.TestCase):
@@ -97,6 +100,214 @@ class TestMCPMonitorProvider(_Base):
         self.assertEqual(snapshot.remote_version, "7")
         self.assertIsNotNone(self.runner.get_job(self.job.id).completed_at)
 
+    def test_mcp_latest_session_guard_falls_back_to_exact_cli_version(self):
+        self.job.remote_version_after = "7"
+        self.job.remote_version_source = "push_ack"
+        self.runner.save_job(self.job)
+        client = FakeMCPStatusClient(error=MCPVersionError("version guard"))
+        provider = MCPStatusProvider(self.runner, client, account_id=self.account.id)
+        calls = []
+
+        def run_kaggle(_account, args, timeout=30):
+            calls.append(list(args))
+            return type("Proc", (), {
+                "returncode": 0,
+                "stdout": f'{args[2]} has status "KernelWorkerStatus.RUNNING"',
+                "stderr": "",
+            })()
+
+        with patch.object(self.accounts, "run_kaggle", side_effect=run_kaggle):
+            updated = provider.check_status(self.job.id)
+
+        self.assertEqual(client.calls, [("alice", "run", "7")])
+        self.assertEqual(calls, [["kernels", "status", "alice/run/7"]])
+        self.assertEqual(updated.status, JobStatus.RUNNING)
+        self.assertEqual(updated.status_observed_source, "kaggle_cli_pinned")
+        self.assertEqual(updated.status_observed_version, "7")
+
+    def test_operator_attested_version_uses_exact_cli_status(self):
+        self.job.remote_version_after = "7"
+        self.job.remote_version_source = "operator_attestation"
+        self.runner.save_job(self.job)
+        client = FakeMCPStatusClient()
+        provider = MCPStatusProvider(self.runner, client, account_id=self.account.id)
+        calls = []
+
+        def run_kaggle(_account, args, timeout=30):
+            calls.append(list(args))
+            return type("Proc", (), {
+                "returncode": 0,
+                "stdout": f'{args[2]} has status "KernelWorkerStatus.QUEUED"',
+                "stderr": "",
+            })()
+
+        with patch.object(self.accounts, "run_kaggle", side_effect=run_kaggle):
+            updated = provider.check_status(self.job.id)
+
+        self.assertEqual(client.calls, [])
+        self.assertEqual(calls, [["kernels", "status", "alice/run/7"]])
+        self.assertEqual(updated.status, JobStatus.QUEUED)
+        self.assertEqual(updated.remote_version_source, "operator_attestation")
+
+    def test_manual_status_observation_survives_temporary_mcp_poll_failure(self):
+        self.job.status = JobStatus.QUEUED
+        self.job.status_uncertain = False
+        self.job.submission_phase = "acknowledged"
+        self.job.remote_version_after = "7"
+        self.job.remote_version_source = "push_ack"
+        self.job.status_observed_at = "2026-12-06T12:00:00+00:00"
+        self.job.status_observed_source = "operator"
+        self.job.status_observed_version = "7"
+        self.runner.save_job(self.job)
+
+        client = FakeMCPStatusClient(error=RuntimeError("private transport details"))
+        provider = MCPStatusProvider(self.runner, client, account_id=self.account.id)
+        updated = provider.check_status(self.job.id)
+
+        self.assertEqual(updated.status, JobStatus.QUEUED)
+        self.assertTrue(updated.status_uncertain)
+        self.assertEqual(updated.status_observed_source, "operator")
+        self.assertEqual(updated.status_observed_version, "7")
+        self.assertIn("RuntimeError", updated.status_poll_error)
+        self.assertNotIn("private transport details", updated.status_poll_error)
+        self.assertEqual(updated.status_poll_failures, 1)
+        self.assertIsNotNone(updated.status_poll_next_at)
+
+    def test_guarded_cli_status_observation_survives_temporary_mcp_poll_failure(self):
+        self.job.status = JobStatus.QUEUED
+        self.job.status_uncertain = False
+        self.job.submission_phase = "acknowledged"
+        self.job.remote_version_after = "7"
+        self.job.remote_version_source = "push_ack"
+        self.job.status_observed_at = "2026-12-06T12:00:00+00:00"
+        self.job.status_observed_source = "kaggle_cli_guarded"
+        self.job.status_observed_version = "7"
+        self.runner.save_job(self.job)
+
+        client = FakeMCPStatusClient(error=TimeoutError("private timeout details"))
+        provider = MCPStatusProvider(self.runner, client, account_id=self.account.id)
+        updated = provider.check_status(self.job.id)
+
+        self.assertEqual(updated.status, JobStatus.QUEUED)
+        self.assertTrue(updated.status_uncertain)
+        self.assertEqual(updated.status_observed_source, "kaggle_cli_guarded")
+        self.assertEqual(updated.status_observed_version, "7")
+        self.assertIn("TimeoutError", updated.status_poll_error)
+        self.assertNotIn("private timeout details", updated.status_poll_error)
+
+    def test_provider_restores_legacy_manual_attestation_from_confirmation(self):
+        self.job.status = JobStatus.UNKNOWN
+        self.job.status_uncertain = True
+        self.job.submission_phase = "acknowledged"
+        self.job.remote_version_after = "7"
+        self.job.remote_version_source = "push_ack"
+        self.job.reservation_id = "cfm-status-restore"
+        self.runner.save_job(self.job)
+        attestation = {
+            "resolution": "acknowledged_status",
+            "method": "operator_status_observation",
+            "acknowledgement": "I_VERIFIED_THIS_EXACT_KERNEL_VERSION_ON_KAGGLE",
+            "kernel_id": self.job.kernel_id,
+            "remote_version_id": "7",
+            "observed_status": JobStatus.QUEUED,
+            "note": "Verified exact version 7 as queued on Kaggle.",
+            "resolved_at": "2026-12-06T12:05:00+00:00",
+        }
+        self.storage.save_pending_runs({"confirmations": [{
+            "confirmation_id": "cfm-status-restore",
+            "job_id": self.job.id,
+            "account_id": self.job.account_id,
+            "kernel_id": self.job.kernel_id,
+            "status": "consumed",
+            "outcome_uncertain": False,
+            "status_reconciliation": attestation,
+            "status_reconciliation_history": [attestation],
+        }]})
+
+        client = FakeMCPStatusClient(error=TimeoutError("private timeout details"))
+        provider = MCPStatusProvider(self.runner, client, account_id=self.account.id)
+        updated = provider.check_status(self.job.id)
+        persisted = self.runner.get_job(self.job.id)
+
+        self.assertEqual(updated.status, JobStatus.QUEUED)
+        self.assertTrue(updated.status_uncertain)
+        self.assertEqual(updated.status_observed_at, attestation["resolved_at"])
+        self.assertEqual(updated.status_observed_source, "operator")
+        self.assertEqual(updated.status_observed_version, "7")
+        self.assertEqual(persisted.status, JobStatus.QUEUED)
+        self.assertEqual(persisted.status_observed_source, "operator")
+
+    def test_unknown_push_ack_status_failure_schedules_retry_without_guessing(self):
+        self.job.status = JobStatus.UNKNOWN
+        self.job.status_uncertain = True
+        self.job.submission_phase = "acknowledged"
+        self.job.remote_version_after = "7"
+        self.job.remote_version_source = "push_ack"
+        self.runner.save_job(self.job)
+
+        client = FakeMCPStatusClient(error=TimeoutError("private timeout details"))
+        provider = MCPStatusProvider(self.runner, client, account_id=self.account.id)
+        updated = provider.check_status(self.job.id)
+
+        self.assertEqual(updated.status, JobStatus.UNKNOWN)
+        self.assertTrue(updated.status_uncertain)
+        self.assertEqual(updated.status_poll_failures, 1)
+        self.assertIsNotNone(updated.status_poll_next_at)
+        self.assertTrue(provider.supports_uncertain_retry(updated))
+
+    def test_successful_mcp_poll_clears_retry_state_and_replaces_observation(self):
+        from types import SimpleNamespace
+
+        self.job.status = JobStatus.QUEUED
+        self.job.status_uncertain = True
+        self.job.submission_phase = "acknowledged"
+        self.job.remote_version_after = "7"
+        self.job.remote_version_source = "push_ack"
+        self.job.status_observed_at = "2026-12-06T12:00:00+00:00"
+        self.job.status_observed_source = "operator"
+        self.job.status_observed_version = "7"
+        self.job.status_poll_error = "A previous status refresh failed."
+        self.job.status_poll_failures = 3
+        self.job.status_poll_next_at = "2026-12-06T12:00:00+00:00"
+        self.runner.save_job(self.job)
+
+        client = FakeMCPStatusClient(result=SimpleNamespace(
+            raw_status="RUNNING",
+            status=JobStatus.RUNNING,
+            uncertain=False,
+            failure_message=None,
+        ))
+        provider = MCPStatusProvider(self.runner, client, account_id=self.account.id)
+        updated = provider.check_status(self.job.id)
+
+        self.assertEqual(updated.status, JobStatus.RUNNING)
+        self.assertFalse(updated.status_uncertain)
+        self.assertEqual(updated.status_observed_source, "mcp")
+        self.assertEqual(updated.status_observed_version, "7")
+        self.assertIsNone(updated.status_poll_error)
+        self.assertEqual(updated.status_poll_failures, 0)
+        self.assertIsNone(updated.status_poll_next_at)
+
+    def test_mcp_provider_records_first_queued_timestamp(self):
+        from types import SimpleNamespace
+
+        self.job.status = JobStatus.SUBMITTED
+        self.job.submission_phase = "acknowledged"
+        self.job.remote_version_after = "7"
+        self.job.remote_version_source = "push_ack"
+        self.job.queued_at = None
+        self.runner.save_job(self.job)
+        client = FakeMCPStatusClient(result=SimpleNamespace(
+            raw_status="QUEUED",
+            status=JobStatus.QUEUED,
+            uncertain=False,
+            failure_message=None,
+        ))
+        provider = MCPStatusProvider(self.runner, client, account_id=self.account.id)
+        updated = provider.check_status(self.job.id)
+        self.assertEqual(updated.status, JobStatus.QUEUED)
+        self.assertIsNotNone(updated.queued_at)
+
     def test_mcp_provider_records_first_running_timestamp(self):
         from types import SimpleNamespace
 
@@ -136,6 +347,7 @@ class TestMCPMonitorProvider(_Base):
         self.assertEqual(snapshot.status, JobStatus.UNKNOWN)
         self.assertTrue(snapshot.uncertain)
         self.assertNotIn("signed-url-or-token-secret", snapshot.error_message)
+        self.assertIn("(RuntimeError)", snapshot.error_message)
         cli_status.assert_not_called()
 
     def test_mcp_provider_refuses_to_use_another_accounts_connection(self):
@@ -262,6 +474,23 @@ class TestZipOutputManager(_Base):
         outputs = [RemoteOutput("stats.zip"), RemoteOutput("model.pt")]
         self.assertEqual(ZipOutputManager.select_zip(outputs).name, "stats.zip")
 
+    def test_operator_attested_version_is_pinned_for_output_listing(self):
+        self.job.remote_version_after = "4"
+        self.job.remote_version_source = "operator_attestation"
+        self.runner.save_job(self.job)
+        adapter = FakeOutputAdapter([("summary.csv", 12)])
+        manager = ZipOutputManager(self.runner, storage=self.storage, adapter=adapter)
+
+        listing = manager.list_outputs(self.job.id)
+
+        self.assertEqual(listing["remote_version"], "4")
+        self.assertEqual(listing["version_source"], "operator_attestation")
+        self.assertEqual(adapter.listed, [(self.job.kernel_id, "4")])
+
+        with self.assertRaisesRegex(OutputError, "differs from the run's recorded version"):
+            manager.list_outputs(self.job.id, version="5")
+        self.assertEqual(len(adapter.listed), 1)
+
     def test_download_only_zip_and_record_history(self):
         dest = self.tmp / "experiments" / "E1"
         dest.mkdir(parents=True)
@@ -284,6 +513,76 @@ class TestZipOutputManager(_Base):
         self.assertEqual(result["record"]["remote_version"], "3")
         self.assertEqual(len(result["record"]["checksum"]), 64)
         self.assertEqual(len(manager.history(self.job.id)), 1)
+
+    def test_download_multiple_selected_zips_from_one_exact_version(self):
+        dest = self.tmp / "multi-dest"
+        dest.mkdir()
+        adapter = FakeOutputAdapter([
+            ("metrics.zip", 11),
+            ("plots.zip", 22),
+            ("model.pt", 99),
+            ("summary.csv", 33),
+        ])
+        manager = ZipOutputManager(self.runner, storage=self.storage, adapter=adapter)
+
+        result = manager.download_zips(
+            self.job.id, ["metrics.zip", "plots.zip"], dest, version="3"
+        )
+
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["remote_version"], "3")
+        self.assertEqual(result["downloaded_files"], ["metrics.zip", "plots.zip"])
+        self.assertEqual(adapter.listed, [(self.job.kernel_id, "3")])
+        self.assertEqual(adapter.downloads, [("metrics.zip", "3"), ("plots.zip", "3")])
+        self.assertTrue(zipfile.is_zipfile(dest / "metrics.zip"))
+        self.assertTrue(zipfile.is_zipfile(dest / "plots.zip"))
+        self.assertFalse((dest / "model.pt").exists())
+        self.assertFalse((dest / "summary.csv").exists())
+        self.assertFalse(result["extracted"])
+        self.assertEqual(len(manager.history(self.job.id)), 2)
+
+    def test_download_multiple_rejects_unlisted_nonzip_and_checkpoint_files(self):
+        dest = self.tmp / "multi-reject-dest"
+        dest.mkdir()
+        adapter = FakeOutputAdapter([
+            ("metrics.zip", 11),
+            ("model.pt", 99),
+            ("summary.csv", 33),
+        ])
+        manager = ZipOutputManager(self.runner, storage=self.storage, adapter=adapter)
+
+        for selected, message in (
+            (["missing.zip"], "not in the selected Kaggle version"),
+            (["summary.csv"], "zips.*only ZIP"),
+            (["model.pt"], "zips.*only ZIP"),
+            (["metrics.zip", "metrics.zip"], "duplicate"),
+            ([], "Select at least one"),
+        ):
+            with self.subTest(selected=selected), self.assertRaisesRegex(OutputError, message):
+                manager.download_zips(self.job.id, selected, dest, version="3")
+
+        self.assertEqual(adapter.downloads, [])
+        self.assertFalse(list(dest.iterdir()))
+
+    def test_download_multiple_reports_partial_conflict_without_overwriting(self):
+        dest = self.tmp / "multi-partial-dest"
+        dest.mkdir()
+        (dest / "metrics.zip").write_bytes(b"keep-existing")
+        adapter = FakeOutputAdapter([("metrics.zip", 11), ("plots.zip", 22)])
+        manager = ZipOutputManager(self.runner, storage=self.storage, adapter=adapter)
+
+        result = manager.download_zips(
+            self.job.id, ["metrics.zip", "plots.zip"], dest, version="3"
+        )
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["downloaded_files"], ["plots.zip"])
+        self.assertEqual(result["failed_files"][0]["name"], "metrics.zip")
+        self.assertEqual(result["failed_files"][0]["status"], "exists")
+        self.assertEqual((dest / "metrics.zip").read_bytes(), b"keep-existing")
+        self.assertTrue(zipfile.is_zipfile(dest / "plots.zip"))
+        self.assertEqual(adapter.downloads, [("plots.zip", "3")])
 
     def test_existing_file_is_not_overwritten(self):
         dest = self.tmp / "dest"
@@ -591,14 +890,67 @@ class TestCliVersionedOutputMethods(_Base):
         self.assertEqual(command[2], "alice/run/7")
         self.assertEqual(command[-2:], ["--file-pattern", "^metrics\\.zip$"])
 
-    def test_download_output_rejects_non_zip_and_path_traversal(self):
+    def test_download_output_rejects_path_traversal(self):
         with patch.object(self.accounts, "run_kaggle") as run_kaggle:
             with self.assertRaisesRegex(ValueError, "plain file name"):
                 self.runner.download_kernel_output_file(
                     self.job.id, "../metrics.zip", "7", self.tmp
                 )
-            with self.assertRaisesRegex(ValueError, "Only ZIP"):
-                self.runner.download_kernel_output_file(
-                    self.job.id, "model.pt", "7", self.tmp
-                )
         run_kaggle.assert_not_called()
+
+    def test_download_output_accepts_individual_non_zip_file(self):
+        from types import SimpleNamespace
+
+        destination = self.tmp / "csv-output"
+        destination.mkdir()
+
+        def fake_run(_account, command, **_kwargs):
+            target_dir = Path(command[command.index("-p") + 1])
+            (target_dir / "summary.csv").write_text("epoch,loss\n1,0.2\n")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with patch.object(self.accounts, "run_kaggle", side_effect=fake_run) as run_kaggle:
+            result = self.runner.download_kernel_output_file(
+                self.job.id, "summary.csv", "7", destination
+            )
+        self.assertEqual(Path(result).read_text(), "epoch,loss\n1,0.2\n")
+        self.assertEqual(run_kaggle.call_args.args[1][2], "alice/run/7")
+
+
+class TestOutputDownloadTaskStartup(_Base):
+    def setUp(self):
+        super().setUp()
+        self.tasks = OutputDownloadTaskManager(ZipOutputManager(self.runner))
+        self.destination = self.tmp / "downloads"
+        self.destination.mkdir()
+
+    def test_thread_constructor_failure_marks_task_failed(self):
+        with patch(
+            "kaggle_fleet.output_manager.threading.Thread",
+            side_effect=RuntimeError("private thread constructor detail"),
+        ):
+            task = self.tasks.start(
+                self.job.id, ["metrics.zip"], self.destination
+            )
+
+        self.assertEqual(task["status"], "failed")
+        self.assertEqual(task["stage"], "failed")
+        self.assertIn("RuntimeError", task["error"])
+        self.assertNotIn("private thread constructor detail", task["error"])
+
+    def test_thread_start_failure_marks_task_failed(self):
+        fake_thread = type("FakeThread", (), {})()
+        fake_thread.start = lambda: (_ for _ in ()).throw(
+            OSError("private scheduler detail")
+        )
+        with patch(
+            "kaggle_fleet.output_manager.threading.Thread", return_value=fake_thread
+        ):
+            task = self.tasks.start(
+                self.job.id, ["metrics.zip"], self.destination
+            )
+
+        self.assertEqual(task["status"], "failed")
+        self.assertEqual(task["stage"], "failed")
+        self.assertIn("OSError", task["error"])
+        self.assertNotIn("private scheduler detail", task["error"])

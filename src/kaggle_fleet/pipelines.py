@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 import time
 import uuid
 from pathlib import Path
@@ -63,8 +62,6 @@ def load_definition(path: str | Path) -> dict[str, Any]:
         raise FileNotFoundError(f"Pipeline file not found: {path}")
     text = path.read_text(encoding="utf-8")
     if path.suffix.lower() == ".toml":
-        if sys.version_info < (3, 11):
-            raise ValueError("TOML pipeline files need Python 3.11+ (tomllib). Use fleet.json instead.")
         import tomllib
         try:
             return tomllib.loads(text)

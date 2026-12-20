@@ -199,7 +199,7 @@ class NotebookManager:
         stat = path.stat()
         file_size = stat.st_size
         import datetime
-        mtime = datetime.datetime.fromtimestamp(stat.st_mtime, datetime.timezone.utc).isoformat()
+        mtime = datetime.datetime.fromtimestamp(stat.st_mtime, datetime.UTC).isoformat()
 
         info = NotebookInfo(
             name=path.name,

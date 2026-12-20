@@ -12,27 +12,29 @@ KaggleFleet supports two Telegram directions:
 
 The Telegram receiver and run worker are separate threads owned by the same `kfleet serve` process. The receiver is read-only; it is not a remote job-control shell.
 
-Job-linked lifecycle messages include a Kaggle version only when confirmed, plus
-the optional KaggleFleet Version Label. The same version context is included in
-the generic webhook payload used for Discord-compatible webhooks. The label is
-local KaggleFleet metadata, not Kaggle.com's official Version Name; see
-[Job Version Labels](version-labels.md).
-
-
 No Telegram SDK is required; the integration uses the Python standard-library HTTP client.
 
 ## 2. Initial setup
 
-Configure the bot with a private one-to-one chat ID:
+Configure the bot with its existing private one-to-one chat ID:
 
 ```bash
 kfleet notify telegram --chat-id YOUR_PRIVATE_TELEGRAM_CHAT_ID
 kfleet notify test
 ```
 
-Open the bot's private chat and send `/start`. The configured Telegram destination must be the numeric ID of that private chat. In a private chat, the chat ID and sender ID match.
+Open the bot's private chat and send `/start`. This private chat remains the only authorized Control Center destination. In a private chat, the chat ID and sender ID match.
 
-KaggleFleet ignores groups, channels and other senders. If a webhook is already configured for the bot, the receiver checks `getWebhookInfo` and does not delete or replace the webhook. Outgoing notifications can still work, but long polling will not start until the deployment that owns the webhook removes or migrates it.
+To send lifecycle notifications to a group without moving Control Center into that group, add the bot to the group and send `/groupid@YOUR_BOT_USERNAME`. The bot replies with that group's chat ID. Configure it as the outgoing destination:
+
+```bash
+kfleet notify telegram-target --chat-id YOUR_GROUP_CHAT_ID
+kfleet notify test
+```
+
+The notification destination is stored separately from the private control chat. To send notifications to the private chat again, run `kfleet notify telegram-target --clear`. Older configurations without a separate notification destination continue to send notifications to the existing private chat.
+
+Only `/groupid` is handled in groups. Group commands, callbacks and other senders are not authorized to use Control Center. If a webhook is already configured for the bot, the receiver checks `getWebhookInfo` and does not delete or replace the webhook. Long polling will not start until the deployment that owns the webhook removes or migrates it.
 
 ## 3. Commands and menu
 
@@ -54,8 +56,9 @@ Job notifications can include Status and Logs callback buttons, an Outputs butto
 
 ## 4. Authentication and privacy
 
-- Only the configured private chat is authorized. Both Telegram `chat.id` and `from.id` must match the configured chat ID.
-- Group chats, channels, and other users are ignored.
+- Only the configured private chat is authorized for Control Center. Both Telegram `chat.id` and `from.id` must match the configured private chat ID.
+- Groups may invoke only `/groupid` to discover their own chat ID for notification setup. Other group commands, callbacks and data requests are ignored.
+- Outgoing lifecycle notifications may target a separate group chat ID; this does not grant that group access to private Control Center data.
 - The bot is read-only: it cannot push notebooks, stop/delete kernels, switch accounts, enable/disable members, edit credentials or change settings.
 - `/quota` uses the existing `AccountManager.get_actual_quota` path and its five-minute cache. It does not substitute local GPU-hour estimates for Kaggle's actual quota.
 - `/logs` is bounded and snapshot-only. Live logs remain in the Dashboard.
@@ -102,63 +105,83 @@ The worker calls `retry_pending_notifications()` at the beginning of each tick, 
 
 The outbox improves recovery across temporary outages and service restarts but does not provide exactly-once delivery. If Telegram accepts a message and the response is lost before local success is persisted, a retry can produce a duplicate.
 
-## 8. Optional private Dashboard access through Tailscale
+## 8. Private Dashboard button through Tailscale
 
-KaggleFleet only sends a Dashboard URL to Telegram when
-`KAGGLE_FLEET_DASHBOARD_URL` contains a valid HTTPS URL. Do not use `localhost`
-or `127.0.0.1` for a phone link.
+KaggleFleet only sends a Dashboard URL to Telegram when `KAGGLE_FLEET_DASHBOARD_URL` contains a valid HTTPS URL. `localhost` and `127.0.0.1` must not be used for a phone link.
 
-For private mobile access, an operator can use **Tailscale Serve** to proxy HTTPS
-to the loopback Dashboard:
+The deployed private endpoint is:
+
+```text
+https://kfleet-hub.tailc984e4.ts.net/
+```
+
+Tailscale topology:
+
+- Ubuntu 24.04.5 LTS laptop, Tailscale hostname `kfleet-hub`.
+- iPhone Tailscale device `iphone-13`.
+- Both devices are members of the same Tailnet.
+- Tailscale MagicDNS and HTTPS Certificates are enabled.
+- Tailscale Serve proxies the HTTPS endpoint to `http://127.0.0.1:8080` and reports `tailnet only`.
+- This is Tailscale Serve, not Funnel; it is not intended to expose the Dashboard to arbitrary public Internet clients.
+
+The laptop must remain powered on, online and running both `tailscaled` and `kagglefleet.service` for the phone to reach the Dashboard. The phone can use Wi-Fi or cellular data, provided Tailscale is connected.
+
+Serve configuration used on the laptop:
 
 ```bash
 sudo tailscale serve --bg http://127.0.0.1:8080
 sudo tailscale serve status
 ```
 
-Keep the service tailnet-only. Do not use Tailscale Funnel, public port
-forwarding, or an unauthenticated public reverse proxy. The Dashboard has no
-built-in authentication; `--allow-host` validates the Host header but is not
-an authentication mechanism.
+### Host-header allow-list
 
-Set the URL and allow-list to the operator's own MagicDNS hostname. For example,
-replace `your-device.your-tailnet.ts.net` with the actual hostname assigned by
-the operator's tailnet:
+The first mobile attempt loaded the page shell but the Dashboard displayed `Server unreachable`. The API was rejecting the Tailscale hostname with:
 
-```ini
-[Service]
-Environment="KAGGLE_FLEET_DASHBOARD_URL=https://your-device.your-tailnet.ts.net"
+```text
+403 Forbidden: unexpected Host header
 ```
 
-Start KaggleFleet with the matching `--allow-host` value, while retaining the
-member's existing service options:
+The service now starts with the existing CLI option:
 
-```bash
-kfleet serve --allow-host your-device.your-tailnet.ts.net
+```text
+--allow-host kfleet-hub.tailc984e4.ts.net
 ```
 
-Verify the approved Host header locally:
+After restart, the local API probe with the Tailscale Host header returned HTTP 200:
 
 ```bash
-curl -sS -i \\
-  -H 'Host: your-device.your-tailnet.ts.net' \\
+curl -sS -i \
+  -H 'Host: kfleet-hub.tailc984e4.ts.net' \
   http://127.0.0.1:8080/api/status
 ```
 
-The server machine, Tailscale daemon, Serve mapping and KaggleFleet service must
-remain online for the phone to reach the Dashboard. A service restart reloads
-the Telegram receiver, worker and Dashboard URL environment. Before restarting,
-check for active or queued runs. Do not start a second worker for the same state
-directory.
+### systemd Dashboard URL configuration
+
+The systemd user service uses a separate drop-in:
+
+```text
+~/.config/systemd/user/kagglefleet.service.d/zzz-kagglefleet-tailscale.conf
+```
+
+Relevant non-secret settings:
+
+```ini
+[Service]
+Environment="KAGGLE_FLEET_DASHBOARD_URL=https://kfleet-hub.tailc984e4.ts.net"
+ExecStart=
+ExecStart=/home/tiendat/anaconda3/bin/python -u -c "from kaggle_fleet.cli import main; raise SystemExit(main(['serve', '--mcp-account', '<EXISTING_MCP_ACCOUNT>', '--allow-host', 'kfleet-hub.tailc984e4.ts.net']))"
+```
+
+Preserve the existing MCP account option and the other systemd drop-ins (keyring, worker and audit-source configuration) when maintaining the service. Do not copy secrets into Markdown or commit them to source control.
 
 ### Dashboard troubleshooting
 
 | Symptom | Check |
 |---|---|
-| Telegram notification has no Dashboard button | Confirm `KAGGLE_FLEET_DASHBOARD_URL` is configured and uses HTTPS |
-| Dashboard opens but says `Server unreachable` | Confirm `--allow-host` matches the hostname and the Host-header probe returns HTTP 200 |
-| Phone cannot connect | Confirm the phone and server are on the same tailnet, Serve is active, and the local Dashboard returns HTTP 200 |
-| Dashboard is offline when the server is off | Expected: Serve proxies to a local service, so the server and KaggleFleet must be running |
+| Telegram notification has no Dashboard button | Confirm the systemd process environment contains `KAGGLE_FLEET_DASHBOARD_URL` and it is HTTPS |
+| Dashboard opens but says `Server unreachable` | Confirm `--allow-host kfleet-hub.tailc984e4.ts.net` is active and the `/api/status` Host-header probe returns HTTP 200 |
+| iPhone cannot connect | Check iPhone Tailscale is connected, laptop is online, Serve status is active and the local Dashboard returns HTTP 200 |
+| Dashboard is offline when laptop is off | Expected: Serve proxies to a local service, so the laptop and KaggleFleet must be running |
 
 ## 9. Useful operational checks
 
@@ -171,24 +194,37 @@ systemctl --user show --no-pager kagglefleet.service -p MainPID -p ExecStart
 tailscale status
 sudo tailscale serve status
 
-# Check local Dashboard API through the operator's approved Tailscale Host header
-curl -sS -i \\
-  -H 'Host: your-device.your-tailnet.ts.net' \\
+# Check local Dashboard API through its approved Tailscale Host header
+curl -sS -i \
+  -H 'Host: kfleet-hub.tailc984e4.ts.net' \
   http://127.0.0.1:8080/api/status | head -n 15
 ```
 
 A service restart reloads the Telegram receiver, worker and Dashboard URL environment. Before restarting, check for active or queued runs. Do not start a second worker for the same state directory.
 
-## 10. Deployment validation checklist
+## 10. Validation recorded on 2026-12-03
 
-Validate each channel separately; a successful Dashboard response does not prove
-that Telegram polling or webhook delivery is available.
+| Check | Result |
+|---|---:|
+| Telegram Control Center + transport diagnostics | **25 passed** |
+| Telegram send retry + transport diagnostics + control + phase1 notification tests | **60 passed** |
+| Ruff on Telegram-touched source/tests | Passed |
+| `git diff --check` after Telegram patches | Passed |
+| Real `kfleet notify test` | Telegram **OK**, webhook **OK** |
+| Telegram runtime | User-confirmed stable after service restart |
+| Dashboard host allow-list probe | HTTP **200** |
+| Service environment Dashboard URL | Configured |
 
-- `systemctl --user is-active kagglefleet.service` reports `active`.
-- `curl http://127.0.0.1:8080/api/status` returns HTTP 200 locally.
-- `kfleet notify test` reports the expected result for each configured channel.
-- A new test Job emits the expected lifecycle events and includes only a confirmed
-  Kaggle version number plus its optional KaggleFleet Version Label.
-- Telegram polling diagnostics are checked independently from outgoing
-  `sendMessage` delivery; temporary network failures do not prove that webhook
-  delivery failed.
+The full 605-test suite was run after the offline-sync patch but before the later Telegram diagnostics/send-retry patches. The 25- and 60-test runs are focused regressions, not additional full-suite runs.
+
+## 11. Relevant files
+
+- `src/kaggle_fleet/telegram_control.py`
+- `src/kaggle_fleet/notifications.py`
+- `src/kaggle_fleet/kaggle_runner.py`
+- `src/kaggle_fleet/worker.py`
+- `src/kaggle_fleet/storage.py`
+- `tests/test_telegram_control.py`
+- `tests/test_telegram_transport_diagnostics.py`
+- `tests/test_telegram_send_retry.py`
+- `docs/external-run-discovery.md`

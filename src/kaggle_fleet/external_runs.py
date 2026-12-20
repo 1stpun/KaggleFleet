@@ -15,7 +15,8 @@ import csv
 import hashlib
 import io
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
+from collections.abc import Mapping
 from typing import Any
 
 from .models import JobRecord, JobStatus, SourceMode, utc_now_iso
@@ -29,6 +30,14 @@ _BOOTSTRAP_WINDOW = timedelta(hours=12)
 # guaranteed to be identical. This small window correlates known Fleet pushes
 # without suppressing later runs started independently on Kaggle.
 _INTERNAL_RUN_MATCH_WINDOW = timedelta(minutes=5)
+_MCP_RUN_TIME_TOLERANCE_SECONDS = 2.0
+_INTERNAL_ACTIVE_STATUSES = {
+    JobStatus.STAGING, JobStatus.SUBMITTED, JobStatus.QUEUED,
+    JobStatus.RUNNING, JobStatus.UNKNOWN,
+}
+_INTERNAL_TERMINAL_STATUSES = {
+    JobStatus.COMPLETE, JobStatus.ERROR, JobStatus.CANCELLED, JobStatus.DOWNLOADED,
+}
 
 
 def normalize_last_run_time(value: Any) -> str | None:
@@ -49,15 +58,50 @@ def normalize_last_run_time(value: Any) -> str | None:
         if parsed is None:
             return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).isoformat()
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).isoformat()
+
+
+def _normalize_metadata_run_time(value: Any) -> str | None:
+    """Normalize the MCP metadata timestamp for the same Kaggle latest run.
+
+    Kaggle MCP responses normally expose an RFC3339 value. Accept the common
+    protobuf JSON timestamp shape as well, but never infer a timestamp when
+    the field is absent or malformed.
+    """
+    if isinstance(value, datetime):
+        return normalize_last_run_time(value.isoformat())
+    if isinstance(value, Mapping):
+        seconds = value.get("seconds")
+        nanos = value.get("nanos", 0)
+        if (
+            isinstance(seconds, (int, float))
+            and not isinstance(seconds, bool)
+            and isinstance(nanos, (int, float))
+            and not isinstance(nanos, bool)
+        ):
+            try:
+                stamp = datetime.fromtimestamp(
+                    float(seconds) + float(nanos) / 1_000_000_000,
+                    tz=UTC,
+                )
+            except (OverflowError, OSError, ValueError):
+                return None
+            return stamp.isoformat()
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return datetime.fromtimestamp(float(value), tz=UTC).isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
+    return normalize_last_run_time(value)
 
 
 def _timestamp(value: str) -> datetime:
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def parse_kernel_list_csv(raw: str) -> list[dict[str, str]]:
@@ -113,17 +157,19 @@ def parse_kernel_list_csv(raw: str) -> list[dict[str, str]]:
     return records
 
 
-def list_owned_kernels(account_manager: Any, account: Any, page_size: int = 200) -> list[dict[str, str]]:
+def list_owned_kernels(account_manager: Any, account: Any, page_size: int = 100) -> list[dict[str, str]]:
     """List all account-owned kernels, newest runs first, via its isolated Kaggle CLI."""
-    if not 1 <= int(page_size) <= 200:
-        raise ValueError("Kernel discovery page_size must be between 1 and 200.")
+    # The Kaggle kernels-list endpoint caps this CLI projection at 100 rows.
+    # Asking for 200 makes a full 100-row page look short and stops pagination.
+    if not 1 <= int(page_size) <= 100:
+        raise ValueError("Kernel discovery page_size must be between 1 and 100.")
     page_size = int(page_size)
     rows_by_ref: dict[str, dict[str, str]] = {}
     page_fingerprints: set[tuple[tuple[str, str], ...]] = set()
     page = 1
 
     # The CLI returns at most one (latest-run) row per kernel on each page.
-    # Paginate so accounts with more than 200 kernels do not silently lose
+    # Paginate so accounts with more than 100 kernels do not silently lose
     # older entries that were run during the Fleet host's offline window.
     while page <= 1000:
         proc = account_manager.run_kaggle(
@@ -170,41 +216,53 @@ class ExternalRunDiscovery:
         runner: Any,
         *,
         interval_seconds: int = 120,
-        page_size: int = 200,
+        page_size: int = 100,
         bootstrap_status_limit: int = 25,
+        metadata_clients: dict[str, Any] | None = None,
     ) -> None:
         if interval_seconds < 30:
             raise ValueError("External discovery interval must be at least 30 seconds.")
-        if not 1 <= page_size <= 200:
-            raise ValueError("External discovery page_size must be between 1 and 200.")
+        if not 1 <= page_size <= 100:
+            raise ValueError("External discovery page_size must be between 1 and 100.")
         if bootstrap_status_limit < 0:
             raise ValueError("bootstrap_status_limit cannot be negative.")
         self.runner = runner
         self.interval_seconds = int(interval_seconds)
         self.page_size = int(page_size)
         self.bootstrap_status_limit = int(bootstrap_status_limit)
+        # Account-scoped read-only Kaggle MCP clients. Each key is a Fleet
+        # account ID; clients are never shared across accounts.
+        self.metadata_clients = dict(metadata_clients or {})
         self._last_scan_monotonic = 0.0
 
     @staticmethod
-    def _matches_internal_run(
+    def _internal_run_match_state(
         account_id: str,
         kernel_ref: str,
         run_key: str,
         local_jobs: list[JobRecord],
-    ) -> bool:
-        """Identify a recent lastRunTime already represented by a Fleet push.
+    ) -> bool | None:
+        """Correlate a Kaggle latest-run timestamp with a Fleet job lifecycle.
+
+        Returns True for a run represented by a Fleet job, False for a later
+        independent run, and None when a matching internal job is still active
+        and its terminal boundary is not yet known. The None result is deferred
+        by scan() instead of being imported or checkpointed prematurely.
 
         Kaggle's list endpoint exposes the latest run time per kernel, not the
-        launcher. Correlate it with the submit/start timestamps on an existing
-        internal JobRecord using a narrow tolerance. The discovered timestamp
-        is still checkpointed, so a later Kaggle.com run on the same kernel is
-        detected as a new run.
+        launcher. A long queue delay can place lastRunTime hours after push or
+        submit, so point-in-time matching alone is insufficient. Once a job is
+        terminal, the whole push-to-completion interval is used as its lifecycle
+        window. A later timestamp beyond that interval remains discoverable as
+        a separate Kaggle.com run, including another execution of the same
+        notebook version.
         """
         try:
             observed = _timestamp(run_key)
         except (TypeError, ValueError):
             return False
 
+        deferred = False
         for job in local_jobs:
             if (
                 job.account_id != account_id
@@ -214,9 +272,12 @@ class ExternalRunDiscovery:
             ):
                 continue
 
-            # Old JobRecords may predate submission_phase; their persisted
-            # submit/start timestamps still provide usable provenance.
-            anchors = (job.started_at, job.submitted_at, job.push_invoked_at)
+            # Preserve exact timestamp matches for older records and for
+            # sessions whose start was successfully observed by the monitor.
+            anchors = (
+                job.started_at, job.queued_at, job.submitted_at,
+                job.push_invoked_at,
+            )
             for anchor in anchors:
                 if not anchor:
                     continue
@@ -225,7 +286,141 @@ class ExternalRunDiscovery:
                         return True
                 except (TypeError, ValueError):
                     continue
-        return False
+
+            # A run cannot belong to this Fleet submission if Kaggle says it
+            # started materially before the push/submission was invoked.
+            start_values: list[datetime] = []
+            for value in (job.push_invoked_at, job.submitted_at):
+                if not value:
+                    continue
+                try:
+                    start_values.append(_timestamp(value))
+                except (TypeError, ValueError):
+                    continue
+            if not start_values:
+                continue
+            lifecycle_start = min(start_values) - _INTERNAL_RUN_MATCH_WINDOW
+            if observed < lifecycle_start:
+                continue
+
+            status = str(job.status or "").upper()
+            terminal_at = job.completed_at or (
+                job.status_observed_at if status in _INTERNAL_TERMINAL_STATUSES else None
+            )
+            if terminal_at:
+                try:
+                    if observed <= _timestamp(terminal_at) + _INTERNAL_RUN_MATCH_WINDOW:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+                # A run timestamp after this job's terminal boundary is a
+                # genuinely newer run, not a delayed start of this job.
+                continue
+
+            if status in _INTERNAL_ACTIVE_STATUSES:
+                deferred = True
+
+        return None if deferred else False
+
+    @staticmethod
+    def _external_hardware_metadata(
+        account_id: str,
+        owner: str,
+        slug: str,
+        metadata_clients: dict[str, Any],
+        expected_ref: str,
+        expected_last_run_time: str,
+    ) -> tuple[str, bool]:
+        """Read accelerator metadata only when it belongs to this exact run.
+
+        ``get_notebook_info`` describes the current notebook metadata. It can
+        change between the CLI inventory read and this call, so the returned
+        last-run timestamp must match the external row before hardware fields
+        may be attributed to that execution. Unknown is safer than assigning a
+        newer version's GPU/CPU setting to an older run.
+        """
+        client = metadata_clients.get(account_id)
+        if client is None:
+            return "Unknown", False
+        try:
+            info = client.get_notebook_info(owner, slug)
+            if (
+                str(getattr(info, "ref", "")).casefold() != expected_ref.casefold()
+                or str(getattr(info, "owner", "")).casefold() != owner.casefold()
+                or str(getattr(info, "slug", "")).casefold() != slug.casefold()
+            ):
+                return "Unknown", False
+            metadata = getattr(info, "metadata", None)
+            if not isinstance(metadata, dict) and not hasattr(metadata, "get"):
+                return "Unknown", False
+            metadata_run_key = _normalize_metadata_run_time(
+                metadata.get("last_run_time") or metadata.get("lastRunTime")
+            )
+            expected_run_key = normalize_last_run_time(expected_last_run_time)
+            if not metadata_run_key or not expected_run_key:
+                return "Unknown", False
+            try:
+                run_time_delta = abs(
+                    (_timestamp(metadata_run_key) - _timestamp(expected_run_key)).total_seconds()
+                )
+            except (TypeError, ValueError):
+                return "Unknown", False
+            if run_time_delta > _MCP_RUN_TIME_TOLERANCE_SECONDS:
+                return "Unknown", False
+            machine_shape = str(metadata.get("machine_shape") or "").strip()
+
+            def flag(value: Any) -> bool | None:
+                if isinstance(value, bool):
+                    return value
+                if isinstance(value, str):
+                    normalized = value.strip().lower()
+                    if normalized in {"true", "1", "yes"}:
+                        return True
+                    if normalized in {"false", "0", "no"}:
+                        return False
+                return None
+
+            gpu_flag = flag(metadata.get("enable_gpu"))
+            tpu_flag = flag(metadata.get("enable_tpu"))
+            shape = machine_shape.casefold().replace("_", "-").replace(" ", "")
+            shape_is_cpu = shape in {"cpu", "none", "no-accelerator"}
+            shape_says_gpu = any(
+                marker in shape
+                for marker in (
+                    "gpu", "nvidia", "tesla", "a100", "v100", "p100",
+                    "t4", "l4", "h100",
+                )
+            )
+            shape_says_tpu = "tpu" in shape
+
+            # Conflicting flags or a machine-shape/flag contradiction are not
+            # safe grounds for classifying the run as CPU or GPU.
+            if gpu_flag is True and tpu_flag is True:
+                return "Unknown", False
+            if shape_says_gpu and (gpu_flag is False or tpu_flag is True):
+                return "Unknown", False
+            if shape_says_tpu and (tpu_flag is False or gpu_flag is True):
+                return "Unknown", False
+            if shape_is_cpu and (gpu_flag is True or tpu_flag is True):
+                return "Unknown", False
+
+            if gpu_flag is True:
+                return machine_shape or "GPU", True
+            if tpu_flag is True:
+                return machine_shape or "TPU", False
+
+            # CPU is confirmed only when both accelerator flags explicitly say
+            # false, or the provider explicitly identifies the machine as CPU.
+            if gpu_flag is False and tpu_flag is False:
+                if machine_shape and not shape_is_cpu:
+                    return "Unknown", False
+                return machine_shape or "CPU", False
+            if shape_is_cpu and gpu_flag is not True and tpu_flag is not True:
+                return machine_shape or "CPU", False
+        except Exception:
+            # Discovery remains available when MCP metadata is unavailable.
+            pass
+        return "Unknown", False
 
     def scan(self, *, force: bool = False) -> dict[str, Any]:
         """Scan accounts when due and import unseen external latest runs."""
@@ -239,6 +434,7 @@ class ExternalRunDiscovery:
             "imported": 0,
             "bootstrap_imported": 0,
             "recovered_since_last_scan": 0,
+            "deferred_internal_candidates": 0,
             "errors": [],
         }
         if not force and now_mono - self._last_scan_monotonic < self.interval_seconds:
@@ -263,6 +459,10 @@ class ExternalRunDiscovery:
         if not isinstance(pending_accounts, dict):
             pending_accounts = {}
             state["pending_bootstrap"] = pending_accounts
+        pending_internal_accounts = state.get("pending_internal_runs", {})
+        if not isinstance(pending_internal_accounts, dict):
+            pending_internal_accounts = {}
+            state["pending_internal_runs"] = pending_internal_accounts
         dirty = False
         account_manager = self.runner.account_manager
         try:
@@ -326,6 +526,14 @@ class ExternalRunDiscovery:
             pending_items = pending_accounts.get(account.id, [])
             if not isinstance(pending_items, list):
                 pending_items = []
+            pending_internal_items = pending_internal_accounts.get(account.id, [])
+            if not isinstance(pending_internal_items, list):
+                pending_internal_items = []
+            pending_internal_by_ref = {
+                item.get("ref"): item for item in pending_internal_items
+                if isinstance(item, dict) and isinstance(item.get("ref"), str)
+            }
+            next_pending_internal: dict[str, dict[str, str]] = {}
             queued_refs = {
                 item.get("ref") for item in pending_items
                 if isinstance(item, dict) and isinstance(item.get("ref"), str)
@@ -338,15 +546,40 @@ class ExternalRunDiscovery:
                     continue
                 run_key = row["last_run_time"]
                 previous_key = account_state.get(ref)
+                was_pending_internal = ref in pending_internal_by_ref
 
-                # Do not duplicate a KaggleFleet push as an external run.
-                # Still checkpoint its lastRunTime so a later direct Kaggle.com
-                # execution of this same kernel is detected normally.
-                if self._matches_internal_run(
+                # A delayed Kaggle start may occur hours after the Fleet push.
+                # If its matching internal job is still active, defer this key
+                # without advancing the per-kernel checkpoint. Re-evaluate it
+                # after the job reaches a terminal state; then the push-to-
+                # completion interval distinguishes it from a later rerun.
+                internal_match = self._internal_run_match_state(
                     account.id, ref, run_key, local_jobs
-                ):
+                )
+                if internal_match is True:
                     if normalize_last_run_time(previous_key) != run_key:
                         account_state[ref] = run_key
+                    continue
+                if internal_match is None:
+                    next_pending_internal[ref] = {
+                        "ref": ref,
+                        "last_run_time": run_key,
+                    }
+                    summary["deferred_internal_candidates"] += 1
+                    continue
+
+                # A previously deferred key has now been resolved as not
+                # belonging to an internal job. It is already known to be a
+                # new latest-run event, even on the first account scan, so
+                # import directly rather than treating it as old bootstrap
+                # history.
+                if was_pending_internal:
+                    account_state[ref] = run_key
+                    if self._import_run(
+                        account, owner, slug, row, JobStatus.SUBMITTED,
+                        existing_jobs=local_jobs,
+                    ):
+                        summary["imported"] += 1
                     continue
 
                 if previous_key is None:
@@ -364,7 +597,10 @@ class ExternalRunDiscovery:
                         except ValueError:
                             seen_since_checkpoint = False
                     if seen_since_checkpoint:
-                        if self._import_run(account, owner, slug, row, JobStatus.SUBMITTED):
+                        if self._import_run(
+                        account, owner, slug, row, JobStatus.SUBMITTED,
+                        existing_jobs=local_jobs,
+                    ):
                             summary["imported"] += 1
                             summary["recovered_since_last_scan"] += 1
                         continue
@@ -373,7 +609,7 @@ class ExternalRunDiscovery:
                     # recent and that Kaggle still reports as active or just finished.
                     try:
                         recent = _timestamp(run_key) >= (
-                            datetime.now(timezone.utc) - _BOOTSTRAP_WINDOW
+                            datetime.now(UTC) - _BOOTSTRAP_WINDOW
                         )
                     except ValueError:
                         recent = False
@@ -397,7 +633,10 @@ class ExternalRunDiscovery:
                     continue
 
                 account_state[ref] = run_key
-                if self._import_run(account, owner, slug, row, JobStatus.SUBMITTED):
+                if self._import_run(
+                    account, owner, slug, row, JobStatus.SUBMITTED,
+                    existing_jobs=local_jobs,
+                ):
                     summary["imported"] += 1
 
             # Process a bounded number of recent first-seen kernels per scan.
@@ -449,7 +688,9 @@ class ExternalRunDiscovery:
                     "title": str(candidate.get("title") or slug)[:300],
                     "last_run_time": run_key,
                 }
-                if self._import_run(account, owner, slug, row, status):
+                if self._import_run(
+                    account, owner, slug, row, status, existing_jobs=local_jobs
+                ):
                     summary["imported"] += 1
                     summary["bootstrap_imported"] += 1
 
@@ -467,9 +708,14 @@ class ExternalRunDiscovery:
             # offline interval from old history during later scans.
             account_state["_last_successful_scan_at"] = account_scan_started_at
             state_accounts[account.id] = account_state
+            if next_pending_internal:
+                pending_internal_accounts[account.id] = list(next_pending_internal.values())
+            else:
+                pending_internal_accounts.pop(account.id, None)
             dirty = True
 
         state["pending_bootstrap"] = pending_accounts
+        state["pending_internal_runs"] = pending_internal_accounts
         if dirty:
             try:
                 storage.save_document(_DISCOVERY_STATE_NAME, state)
@@ -495,6 +741,8 @@ class ExternalRunDiscovery:
         slug: str,
         row: dict[str, str],
         initial_status: str,
+        *,
+        existing_jobs: list[JobRecord] | None = None,
     ) -> bool:
         run_key = row["last_run_time"]
         identity = "\0".join((account.id, row["ref"], run_key))
@@ -502,7 +750,31 @@ class ExternalRunDiscovery:
         if self.runner.get_job(job_id) is not None:
             return False
 
+        # Older discovery builds may have created an external record with a
+        # different local ID for the same account/kernel/run timestamp. Reuse
+        # that record instead of creating a second row for one Kaggle execution.
+        if existing_jobs is None:
+            try:
+                existing_jobs = self.runner.list_jobs_strict(
+                    account_id=account.id, limit=10_000
+                )
+            except Exception:
+                # Do not import when duplicate detection cannot read the existing
+                # inventory. A skipped direct import can be retried by its caller.
+                # A duplicate row is much harder to reconcile safely.
+                return False
+        for existing in existing_jobs:
+            if (
+                existing.run_origin == "external"
+                and existing.kernel_id.casefold() == row["ref"].casefold()
+                and normalize_last_run_time(existing.external_run_key) == run_key
+            ):
+                return False
+
         now = utc_now_iso()
+        accelerator, enable_gpu = self._external_hardware_metadata(
+            account.id, owner, slug, self.metadata_clients, row["ref"], run_key
+        )
         job = JobRecord(
             id=job_id,
             account_id=account.id,
@@ -512,8 +784,8 @@ class ExternalRunDiscovery:
             title=row.get("title") or slug,
             notebook_path=row["ref"],
             staging_path="",
-            accelerator="Unknown",
-            enable_gpu=False,
+            accelerator=accelerator,
+            enable_gpu=enable_gpu,
             enable_internet=False,
             status=JobStatus.SUBMITTED,
             created_at=run_key,

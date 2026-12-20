@@ -1,4 +1,4 @@
-"""Version-pinned Kaggle MCP output adapter and constrained ZIP downloader."""
+"""Version-pinned Kaggle MCP output adapter and constrained file downloader."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import tempfile
 import urllib.error
 import urllib.request
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -17,7 +18,7 @@ from .output_manager import RemoteOutput
 
 
 class MCPDownloadError(RuntimeError):
-    """A signed output redirect or ZIP download failed a safety check."""
+    """A signed output redirect or file download failed a safety check."""
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -26,7 +27,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 class MCPRedirectDownloader:
-    """Download a selected ZIP from an exact allow-listed HTTPS host.
+    """Download one selected file from an exact allow-listed HTTPS host.
 
     Redirects are handled manually. Every target is revalidated, and no Kaggle
     bearer token, cookies, or other authorization headers are sent to the file
@@ -93,9 +94,9 @@ class MCPRedirectDownloader:
         request = urllib.request.Request(
             url,
             headers={
-                "Accept": "application/zip, application/octet-stream;q=0.9, */*;q=0.1",
+                "Accept": "application/octet-stream, */*;q=0.8",
                 "Accept-Encoding": "identity",
-                "User-Agent": "KaggleFleet/0.1 ZIP downloader",
+                "User-Agent": "KaggleFleet/0.1 output downloader",
             },
             method="GET",
         )
@@ -112,12 +113,16 @@ class MCPRedirectDownloader:
                 f"Output download failed ({type(exc).__name__})."
             ) from None
 
-    def download(self, signed_url: str, destination: str | Path) -> Path:
-        """Download and verify a ZIP, atomically installing it at destination."""
+    def download(
+        self,
+        signed_url: str,
+        destination: str | Path,
+        *,
+        progress_callback: Callable[[int, int | None], None] | None = None,
+    ) -> Path:
+        """Download a selected file atomically, reporting actual transferred bytes."""
         current_url = self._validate_url(signed_url)
         dest = Path(destination)
-        if dest.suffix.lower() != ".zip":
-            raise MCPDownloadError("Only .zip output files are accepted.")
         parent = Path(os.path.abspath(dest.parent))
         if not parent.is_dir():
             raise MCPDownloadError("Output download destination must be an existing regular directory.")
@@ -171,10 +176,10 @@ class MCPRedirectDownloader:
                     except ValueError:
                         raise MCPDownloadError("Output download returned an invalid Content-Length.") from None
                     if expected_length < 0 or expected_length > self.max_bytes:
-                        raise MCPDownloadError("Output ZIP exceeds the configured size limit.")
+                        raise MCPDownloadError("Output file exceeds the configured size limit.")
 
                 fd, temporary_name = tempfile.mkstemp(
-                    prefix=".kfleet-mcp-output-", suffix=".zip", dir=dest.parent
+                    prefix=".kfleet-mcp-output-", suffix=".tmp", dir=dest.parent
                 )
                 temporary = Path(temporary_name)
                 total = 0
@@ -186,15 +191,23 @@ class MCPRedirectDownloader:
                             break
                         total += len(chunk)
                         if total > self.max_bytes:
-                            raise MCPDownloadError("Output ZIP exceeds the configured size limit.")
+                            raise MCPDownloadError("Output file exceeds the configured size limit.")
                         handle.write(chunk)
+                        if progress_callback is not None:
+                            try:
+                                progress_callback(total, expected_length)
+                            except Exception:
+                                # UI progress reporting must never interrupt a download.
+                                pass
                     handle.flush()
                     os.fsync(handle.fileno())
                 if expected_length is not None and total != expected_length:
-                    raise MCPDownloadError("Output ZIP transfer was truncated or had an unexpected length.")
+                    raise MCPDownloadError("Output file transfer was truncated or had an unexpected length.")
 
-            if temporary is None or not zipfile.is_zipfile(temporary):
-                raise MCPDownloadError("Downloaded output is not a valid ZIP archive.")
+            if temporary is None or not temporary.is_file():
+                raise MCPDownloadError("Downloaded output is not a regular file.")
+            if dest.suffix.lower() == ".zip" and not zipfile.is_zipfile(temporary):
+                raise MCPDownloadError("Downloaded output has a .zip extension but is not a valid ZIP archive.")
             if dest.is_symlink() or dest.exists():
                 raise MCPDownloadError("Output download destination changed during the transfer.")
             os.chmod(temporary, 0o644)
@@ -205,7 +218,7 @@ class MCPRedirectDownloader:
         except FileExistsError:
             raise MCPDownloadError("Output download destination already exists.") from None
         except OSError as exc:
-            raise MCPDownloadError(f"Could not safely install ZIP ({type(exc).__name__}).") from None
+            raise MCPDownloadError(f"Could not safely install output file ({type(exc).__name__}).") from None
         finally:
             if fd >= 0:
                 os.close(fd)
@@ -247,7 +260,9 @@ class MCPOutputAdapter:
         self._assert_account(job)
 
         run_version = (
-            job.remote_version_after if job.remote_version_source == "push_ack" else None
+            job.remote_version_after
+            if job.remote_version_source in {"push_ack", "operator_attestation"}
+            else None
         )
         expected_version = str(
             run_version or job.output_version_selected or ""
@@ -266,15 +281,25 @@ class MCPOutputAdapter:
         )
         return [RemoteOutput(file.name) for file in listing.files]
 
-    def download_output_zip(
+    def download_output_file(
         self,
         job: JobRecord,
         version: str,
         remote_name: str,
         destination: Path,
+        *,
+        progress_callback: Callable[[int, int | None], None] | None = None,
     ) -> Path:
         self._assert_job_binding(job, version)
         redirect = self.client.get_output_download_redirect(
             job.username, job.kernel_slug, remote_name, version
         )
-        return self.downloader.download(redirect.url, destination)
+        return self.downloader.download(
+            redirect.url, destination, progress_callback=progress_callback
+        )
+
+    # Backwards-compatible adapter method used by older integrations.
+    def download_output_zip(
+        self, job: JobRecord, version: str, remote_name: str, destination: Path
+    ) -> Path:
+        return self.download_output_file(job, version, remote_name, destination)
