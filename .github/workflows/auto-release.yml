@@ -56,7 +56,11 @@ jobs:
           fi
 
           notes="release-notes.md"
-          awk -v v="$version" '$0 ~ "^## \[" v "\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > "$notes"
+          awk -v v="$version" '
+            $0 == "## [" v "]" || index($0, "## [" v "] - ") == 1 { f=1; next }
+            index($0, "## [") == 1 { f=0 }
+            f
+          ' CHANGELOG.md > "$notes"
           test -s "$notes" || { echo "::error::No CHANGELOG.md section for $version"; exit 1; }
           echo "create_tag=true" >> "$GITHUB_OUTPUT"
 
