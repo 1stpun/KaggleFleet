@@ -87,7 +87,7 @@ Pagination is bounded; repeated tokens, duplicate/unsafe names and malformed pag
 }
 ```
 
-Only a plain relative `.zip` path is accepted. The returned redirect is represented by a handle whose `repr` and `str` redact its signed URL.
+Only a safe relative output-file path is accepted; traversal, absolute paths, and checkpoint extensions are rejected. The returned redirect is represented by a handle whose `repr` and `str` redact its signed URL.
 
 ## 4. Output downloader contract
 
@@ -95,8 +95,8 @@ Only a plain relative `.zip` path is accepted. The returned redirect is represen
 - Redirects are handled manually and each target is revalidated. Cross-host redirects are blocked.
 - Download requests do not carry Kaggle Authorization or Cookie headers.
 - Timeout, redirect-count and streamed-byte limits are enforced; `Content-Length` is checked when present.
-- The payload must be a valid ZIP. It is staged in the destination directory and atomically installed without overwrite. No extraction occurs.
-- ZIPs containing weights/checkpoints are not extracted or individually requested; output listing still allows the existing ZIP-only manager to choose a ZIP.
+- A `.zip` payload must be a valid ZIP archive; other selected regular files are installed as opaque bytes. The download is staged in the destination directory and atomically installed without overwrite. No extraction occurs.
+- Checkpoint files with `.pt`, `.pth`, `.ckpt`, or `.bin` extensions are never downloaded. ZIP archives are not extracted; the caller selects each allowed output file explicitly.
 
 ## 5. Account identity boundary
 

@@ -34,8 +34,8 @@ Requirements:
   finalization. Long-Run uses a cooperative notebook budget instead.
 - Keep automatic output downloads enabled; do not pass `--no-download`.
 - Do not combine `--stop-file` with `--long-run`; the manifest is the completion/yield contract.
-- Use a CLI-backed Kaggle account. The MCP output path currently retrieves selected ZIP files only and
-  cannot validate/extract the full checkpoint output directory. Dispatch fails closed for MCP-backed
+- Use a CLI-backed Kaggle account. The MCP output path retrieves selected regular files and ZIP archives but does not
+  assemble, extract, or validate the full checkpoint output directory. Dispatch fails closed for MCP-backed
   accounts; there is no MCP Long-Run parity in this MVP.
 - The notebook must include the Long-Run protocol. Ordinary notebooks continue to run as ordinary jobs,
   but are not automatically made resumable.
@@ -164,7 +164,7 @@ this Spike without explicit approval of the exact number of Kaggle runs to consu
 
 ## Current implementation limitations
 
-- CLI-backed output download only; MCP ZIP-only accounts are rejected for Long-Run.
+- CLI-backed output download only; MCP-backed accounts are rejected for Long-Run because the MCP path cannot assemble or validate the complete checkpoint bundle.
 - The reference template targets E10's PyTorch/Flower FedAvg pipeline, not arbitrary notebooks.
 - Dataset/source version pinning beyond the notebook source is not enforced yet.
 - TPU's 8-hour budget and the 20-minute finalization reserve are provisional.

@@ -5,7 +5,7 @@ Thanks for helping! Bug reports, docs fixes and pull requests are all welcome.
 ## Development setup
 
 ```bash
-git clone https://github.com/towhaEL/KaggleFleet.git
+git clone https://github.com/totiendat5101103024/KaggleFleet.git
 cd KaggleFleet
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"

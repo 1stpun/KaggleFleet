@@ -7,7 +7,7 @@ on Kaggle GPUs for a human research team. It has two parts:
 To give an agent in *your* research repo this guidance, add a line like this to that repo's
 `AGENTS.md` or `CLAUDE.md`:
 
-> Notebooks run on Kaggle through `kfleet`. Follow https://github.com/towhaEL/KaggleFleet/blob/main/AGENTS.md (Part 1).
+> Notebooks run on Kaggle through `kfleet`. Follow https://github.com/totiendat5101103024/KaggleFleet/blob/main/AGENTS.md (Part 1).
 
 ---
 

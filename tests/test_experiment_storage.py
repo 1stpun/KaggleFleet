@@ -537,6 +537,60 @@ def test_submit_rejects_source_hash_mismatch_and_removes_staging(tmp_path):
     assert list(staging_root.iterdir()) == []
 
 
+def test_submit_rejects_source_changed_before_inspection(tmp_path, monkeypatch):
+    _, runner, notebook = _build_runner(tmp_path)
+    digest = hashlib.sha256(notebook.read_bytes()).hexdigest()
+    original_inspect = runner.notebook_manager.inspect_notebook
+
+    def mutate_before_inspection(path):
+        target = Path(path)
+        data = json.loads(target.read_text(encoding="utf-8"))
+        data["cells"][0]["source"] = ["print('changed')"]
+        target.write_text(json.dumps(data), encoding="utf-8")
+        return original_inspect(path)
+
+    monkeypatch.setattr(
+        runner.notebook_manager,
+        "inspect_notebook",
+        mutate_before_inspection,
+    )
+
+    with pytest.raises(ValueError, match="hash changed during notebook inspection"):
+        runner.submit_job(
+            RunOptions(notebook=str(notebook), strip_outputs=True),
+            expected_source_hash=digest,
+        )
+
+    assert list((tmp_path / "staging").iterdir()) == []
+
+
+def test_submit_rejects_source_changed_during_staging(tmp_path, monkeypatch):
+    _, runner, notebook = _build_runner(tmp_path)
+    digest = hashlib.sha256(notebook.read_bytes()).hexdigest()
+    original_prepare = runner.notebook_manager.prepare_staging
+
+    def prepare_then_mutate(*args, **kwargs):
+        staging_path = original_prepare(*args, **kwargs)
+        data = json.loads(notebook.read_text(encoding="utf-8"))
+        data["cells"][0]["source"] = ["print('changed')"]
+        notebook.write_text(json.dumps(data), encoding="utf-8")
+        return staging_path
+
+    monkeypatch.setattr(
+        runner.notebook_manager,
+        "prepare_staging",
+        prepare_then_mutate,
+    )
+
+    with pytest.raises(ValueError, match="hash changed during staging"):
+        runner.submit_job(
+            RunOptions(notebook=str(notebook), strip_outputs=True),
+            expected_source_hash=digest,
+        )
+
+    assert list((tmp_path / "staging").iterdir()) == []
+
+
 def test_legacy_submit_preserves_same_kernel_rerun_behavior(tmp_path):
     _, runner, notebook = _build_runner(tmp_path)
     options = RunOptions(notebook=str(notebook))

@@ -14,7 +14,7 @@ from kaggle_fleet.server.api_handlers import ApiDispatcher, RawResponse
 from tests.test_phase3 import Phase3Base
 
 _ENV = {k: v for k, v in os.environ.items() if not k.startswith("KAGGLE_FLEET_TELEGRAM")}
-TOKEN = "123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+TOKEN = "123456789:TEST_ONLY_INVALID_TELEGRAM_TOKEN_000000"
 
 
 class WebBase(Phase3Base):

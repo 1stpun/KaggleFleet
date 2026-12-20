@@ -40,9 +40,9 @@ kfleet = "kaggle_fleet.cli:main"
 kaggle-fleet = "kaggle_fleet.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/towhaEL/KaggleFleet"
-Issues = "https://github.com/towhaEL/KaggleFleet/issues"
-Changelog = "https://github.com/towhaEL/KaggleFleet/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/totiendat5101103024/KaggleFleet"
+Issues = "https://github.com/totiendat5101103024/KaggleFleet/issues"
+Changelog = "https://github.com/totiendat5101103024/KaggleFleet/blob/main/CHANGELOG.md"
 
 [tool.setuptools.dynamic]
 version = { attr = "kaggle_fleet.__version__" }

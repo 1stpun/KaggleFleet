@@ -103,7 +103,7 @@ This path is restricted to a consumed confirmation with `outcome_uncertain=false
 
 | Method | Path | Body / query | Description |
 |---|---|---|---|
-| GET | `/api/runs` | `?limit=50&account=<id>` | Internal and discovered external jobs, newest first |
+| GET | `/api/runs` | `?limit=50&offset=0&account=ACCOUNT_ID&status=QUEUED,RUNNING&q=term` | Paginated internal and discovered external jobs, newest first. `limit` is clamped to 1–500 (default 50); `offset` defaults to 0; `account` filters by account ID; `status` accepts comma-separated or repeated values; `q` performs a case-insensitive search. Response includes `jobs`, `total`, `offset`, `limit`, and per-status `counts`. |
 | POST | `/api/runs` | | Disabled (410); use the confirmed Save & Run All flow above |
 | GET | `/api/runs/:id` | `?refresh=1` | One job. Submitted, queued or running jobs are refreshed from Kaggle automatically. |
 | GET | `/api/runs/:id/logs` | | Kernel logs: raw `logs`, plain `text` and parsed `progress` |
@@ -116,6 +116,8 @@ This path is restricted to a consumed confirmation with `outcome_uncertain=false
 | POST | `/api/runs/:id/stop` | `{confirm: true, save_outputs?}` | Stop an internal run by **deleting its kernel** on Kaggle; external runs return `409` |
 | GET | `/api/runs/:id/files` | `?path=rel/path` | Without `path`: the downloaded files. With it: a preview |
 | GET | `/api/runs/:id/report` | `?format=json\|md\|html` | Run report (`html` is a standalone page) |
+
+The Jobs Dashboard currently requests `limit=100` and exposes account and status filters, auto-refresh, and manual refresh. It does not expose the API's `offset` page navigation or `q` search control.
 
 **Monitor and output downloads.** `GET /api/runs/:id/monitor` uses the injected monitor provider. The normal
 server remains CLI-backed unless a programmatic caller supplies an account-routed provider. Internal runs
@@ -207,7 +209,7 @@ It returns `201 {"success": true, "item": {...}}`. Notebook preflight failures r
 `long_run: true` opts into the manifest-gated Long-Run protocol and requires `max_chains >= 2`, automatic
 output downloads, and no `max_runtime_hours` or `stop_file`. The notebook must implement
 `kagglefleet.longrun.v1`; arbitrary notebooks are not auto-detected. The current implementation requires
-a CLI-backed account because MCP ZIP-only output retrieval cannot validate the complete checkpoint bundle.
+a CLI-backed account because MCP output retrieval does not assemble, extract, or validate the complete checkpoint bundle.
 See [`LONG_RUN.md`](LONG_RUN.md) for the protocol and the live-Kaggle validation gate.
 
 ## Sweeps

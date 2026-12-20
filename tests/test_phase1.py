@@ -423,7 +423,7 @@ class TestCliPhase1(unittest.TestCase):
         self.assertTrue(data["job"]["preflight_warnings"])
 
     def test_notify_config_never_prints_secrets(self):
-        token = "123456789:AAH-secret-token-value-abcdefghijklmn"
+        token = "123456789:TEST_ONLY_INVALID_TELEGRAM_TOKEN_000000"
         code, data = self.run_cli("notify", "telegram", "--bot-token", token, "--chat-id", "42", "--json")
         self.assertEqual(code, 0, data)
         code, data = self.run_cli("notify", "webhook", "https://hooks.slack.com/services/T0/B0/XYZSECRET",
@@ -526,7 +526,7 @@ class TestApiPhase1(Phase1Base):
 class TestNotifications(Phase1Base):
     def test_redact(self):
         text = ('push failed key=0123456789abcdef0123456789abcdef '
-                '{"token": "eyJhbGciOiJIUzI1NiJ9.abc"} bot 123456789:AAHabcdefghijklmnopqrstuvwxyz0123456')
+                '{"token": "eyJhbGciOiJIUzI1NiJ9.abc"} bot 123456789:TEST_ONLY_INVALID_TELEGRAM_TOKEN_000000')
         out = redact(text, ("mysecretvalue",))
         self.assertNotIn("0123456789abcdef", out)
         self.assertNotIn("eyJhbGci", out)

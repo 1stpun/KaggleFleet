@@ -92,7 +92,7 @@ The package requires Python `>=3.11` and Kaggle CLI `>=2.2.5` for exact-version 
 ```bash
 mkdir -p ~/src
 cd ~/src
-git clone https://github.com/towhaEL/KaggleFleet.git
+git clone https://github.com/totiendat5101103024/KaggleFleet.git
 cd KaggleFleet
 ```
 

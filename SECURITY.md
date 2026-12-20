@@ -6,7 +6,7 @@ taken seriously.
 ## Reporting a vulnerability
 
 Please **do not open a public issue**. Use GitHub's
-[private vulnerability reporting](https://github.com/towhaEL/KaggleFleet/security/advisories/new)
+[private vulnerability reporting](https://github.com/totiendat5101103024/KaggleFleet/security/advisories/new)
 and include steps to reproduce. We aim to respond within a week.
 
 ## Threat model

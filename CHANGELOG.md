@@ -6,13 +6,35 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-12-20
+## [0.7.0] - 2026-12-20
 
 ### Added
-- Jobs table action that opens the associated notebook page directly on Kaggle, with validation of the
-  `owner/slug` kernel identifier and safe new-tab link attributes.
-- Opt-in manifest-gated Long-Run queue mode (`--long-run`) with immutable notebook source pinning,
-  checkpoint-bundle/manifest validation, experiment-aware chain gating, and an E10 reference template.
+- Manifest-gated Long-Run queue mode with immutable source pinning, checkpoint-bundle and manifest validation, and an E10 reference template.
+- Exact-version queued-session restart orchestration with persisted state and explicit API/Dashboard confirmation; it requires a session controller that can resolve a verified `kernelSessionId`. The current MCP adapter does not support this and rejects cancellation safely.
+- Selected output-file and multi-file downloads with background task tracking (process-local; not recovered after service restart), byte progress, partial-result reporting, and destination-path protections.
+- Account-scoped MCP status/output routing, opt-in all-account MCP serving, guarded status fallback, and explicit rejection of unsafe session cancellation when Kaggle does not expose a verified session ID.
+- Separate Telegram group notification destination and private Control Center authorization, including the `/groupid` helper.
+- Tailscale Serve identity checks and optional user allowlisting for Dashboard/API access.
+
+### Changed
+- Keep the Kaggle owner/slug stable across distinct versions of the same notebook; independent run records bind to acknowledged Kaggle versions instead of generating fingerprint-suffixed kernel slugs.
+- Correlate external runs against the complete internal push-to-terminal lifecycle, defer ambiguous candidates, and obtain external hardware metadata through the matching account's MCP client.
+- Preserve last confirmed status observations across transient polling failures and retry uncertain observations with bounded backoff; status, logs, outputs, and capacity accounting remain version-aware.
+- Prefer fresh Kaggle quota snapshots for capacity and routing decisions; use estimates only as fallback/warning context, not as verified quota.
+- Keep missing or contradictory external accelerator metadata as `Unknown` rather than inferring CPU or confirmed GPU/TPU use.
+
+### Fixed
+- Enforce Kaggle CLI discovery page limits and avoid duplicate or premature external-run imports.
+- Release worker startup locks when thread creation, startup heartbeat, or queue recovery fails.
+- Reject unsafe output paths and symlinked destinations; constrain API downloads to the configured output root and fail download tasks cleanly when startup fails.
+- Prevent an older run/version from inheriting the latest run's status, logs, outputs, or accelerator reservation state.
+
+
+## [0.6.0] - 2026-12-04
+
+### Added
+- Jobs API pagination with bounded page sizes, offset navigation, status counts, account filtering and case-insensitive search across job identifiers and failure details.
+- Jobs Dashboard account/status filters, auto-refresh and manual refresh. It requests up to 100 jobs per load; the REST API separately provides pagination, offset navigation, status counts and search.
 - Opt-in Kaggle MCP read-only transport with runtime request-envelope support,
   account-scoped status/output adapters and constrained ZIP downloads.
 - Version-pinned CLI output listing and single-ZIP download, plus REST monitor/output
@@ -22,12 +44,25 @@ All notable changes to this project are documented here. The format follows
 - Persistent per-job notification event markers to suppress duplicate lifecycle messages.
 - Dedicated `SUBMISSION_UNKNOWN` notifications for ambiguous push outcomes, without automatic retries or duplicate generic queue errors.
 - Discovery and Dashboard tracking for runs launched directly on Kaggle.com by enabled, valid linked accounts, with origin-aware status notifications and latest-run-safe logs/ZIP outputs.
-- External-run discovery correlates delayed Kaggle starts against each Fleet job's full
-  push-to-completion lifecycle and defers ambiguous candidates while the internal job
-  is active; external hardware metadata is read through the matching account-scoped
-  MCP client.
 - Read-only Telegram Control Center with private-chat authorization, `/start` inline menu, status/runs/accounts/quota/logs/output commands, persistent update offsets, and inline action buttons on job notifications.
 
+- Editable Kernel titles with automatically generated, validated slugs; configuration fingerprints allow different seeds/parameters to use distinct Jobs while guarding against duplicate active configurations.
+- Optional KaggleFleet Version Labels (up to 50 characters) are persisted with Jobs and shown in the Jobs list and Telegram/webhook lifecycle notifications beside a confirmed Kaggle version. A Version Label is local KaggleFleet metadata, not Kaggle.com's official Version Name.
+- QUOTA_DIGEST uses Kaggle's actual GPU quota data and reports unavailable quota explicitly instead of substituting estimated fleet usage.
+
+### Changed
+- Save & Run All submissions through KaggleFleet set the Kaggle notebook visibility to Public. Do not submit credentials, API keys, private datasets, confidential code or sensitive outputs.
+- Successful push acknowledgement is recorded as `SUBMITTED`; `RUNNING` now means
+  Kaggle has confirmed execution. Worker and queue reconciliation poll acknowledged
+  submissions before `started_at` is available.
+- The REST bulk-output endpoint now returns `410 Gone`; use exact-version output
+  listing and the selected-ZIP download endpoint instead.
+- External runs are routed through their linked account's CLI credentials, never through
+  the internal MCP `push_ack` monitor; destructive stop and automatic bulk downloads are disabled.
+
+## [0.5.0] - 2026-12-01
+
+### Added
 - Notebook registry for local workspace notebooks and Kaggle notebook references,
   with ownership and source metadata.
 - Read-only preflight and immutable, SHA-256-verified local notebook snapshots.
@@ -38,32 +73,11 @@ All notable changes to this project are documented here. The format follows
 - Real-browser end-to-end coverage for confirmation, cancellation and recovery flows.
 
 ### Changed
-- Active external runs with unavailable accelerator metadata are tracked separately from confirmed GPU/TPU sessions. GPU/TPU preflight warns rather than hard-blocking solely because the external run is unknown; auto-routing prefers accounts with fewer unknown-hardware runs. Kaggle may still count an unknown run if it actually uses an accelerator, so verify it in Kaggle or connect account-scoped MCP metadata.
-- Account CLI and Dashboard now show confirmed GPU/TPU sessions separately from external runs with unknown hardware. Ruff targets Python 3.11, matching the declared minimum runtime.
-- Documented the distinction between legacy chunk chaining and checkpoint-aware Long-Run; legacy
-  `--max-chains` alone does not inspect or restore notebook training state.
-- Successful push acknowledgement is recorded as `SUBMITTED`; `RUNNING` now means
-  Kaggle has confirmed execution. Worker and queue reconciliation poll acknowledged
-  submissions before `started_at` is available.
-- The REST bulk-output endpoint now returns `410 Gone`; use exact-version output
-  listing and the selected-ZIP download endpoint instead.
-- External runs are routed through their linked account's CLI credentials, never through
-  the internal MCP `push_ack` monitor; destructive stop and automatic bulk downloads are disabled.
-
 - Run-now submission uses Preflight, Review and Confirm instead of direct submission.
 - Job history reads fail closed in safety-critical submission and recovery paths.
 - HTTP request validation, Host/Origin checks and request-size limits are stricter.
 - Queue and Sweep retain their automatic output-download preference independently
   of the Run-now confirmation flow.
-
-### Fixed
-- External hardware metadata with missing or contradictory accelerator flags remains `Unknown` rather than being inferred as CPU.
-- Auto-routing uses fresh per-account Kaggle quota snapshots when available and falls back to Fleet estimates only when the snapshot is stale or unavailable.
-- Output download tasks transition to `failed` when their background thread cannot be constructed or started, rather than remaining queued.
-- Version-specific status, logs, output downloads, and reservation reconciliation remain bound to the verified Kaggle version.
-- Dashboard download destinations are constrained to the configured output root, and external discovery pagination respects Kaggle CLI page limits.
-- Worker startup failures release the worker lock, and Dashboard access can require a Tailscale Serve identity allowlist.
-
 
 ## [0.4.0] - 2026-11-30
 
@@ -217,21 +231,3 @@ First public release.
 - Cross-process file locking for the state files, so the CLI and the web panel can run at the same time.
 - Web panel protection against cross-site requests and DNS rebinding.
 - Published on PyPI as `kaggle-fleet` (`pipx install kaggle-fleet`), with a tag-driven release workflow using PyPI Trusted Publishing.
-
-## 2026-12-19 — API destination safety and external discovery pagination
-
-- Restrict browser/API output-download destinations to the configured `outputs_dir`; relative paths
-  are rooted there and symlink/path escapes are rejected before remote transfers.
-- Cap external kernel discovery pages at Kaggle's 100-row API maximum so pagination cannot stop
-  after an internally truncated 100-row page when Fleet asks for 200.
-- Raise the minimum runtime to Python 3.11 and Kaggle CLI 2.2.5 so exact-version CLI selectors are
-  backed by the upstream version-aware implementation.
-
-
-## 2026-12-20 — P7 audit fixes
-
-- External hardware metadata now requires explicit, non-conflicting GPU/TPU flags or an explicit CPU machine shape; missing and contradictory fields remain `Unknown`.
-- Automatic account routing now ranks by fresh Kaggle quota snapshots and excludes accounts whose fresh snapshot confirms zero quota for the requested accelerator. Stale/unavailable snapshots fall back to Fleet estimates without hard-blocking.
-- Auto-routing quota refresh is skipped when the local notebook is invalid or has no executable code.
-- Background output download tasks are marked `failed` if the worker thread cannot be constructed or started, rather than remaining `queued`.
-- Documented that download task state is in-memory and is not resumed across service restarts.

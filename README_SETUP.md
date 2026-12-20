@@ -3,7 +3,7 @@
 **Audience:** KaggleFleet team members cloning this repository for the first time.
 **Minimum Python:** Python 3.11.
 **Minimum Kaggle CLI:** 2.2.5.
-**Repository:** <https://github.com/towhaEL/KaggleFleet>
+**Repository:** <https://github.com/totiendat5101103024/KaggleFleet>
 
 This guide covers a personal/member installation. It installs KaggleFleet into a project-local virtual environment, configures the member's own Kaggle account, and starts the local Dashboard and background worker.
 
@@ -53,7 +53,7 @@ git --version
 ```bash
 mkdir -p ~/src
 cd ~/src
-git clone https://github.com/towhaEL/KaggleFleet.git
+git clone https://github.com/totiendat5101103024/KaggleFleet.git
 cd KaggleFleet
 ```
 
@@ -116,7 +116,7 @@ git --version
 ```bash
 mkdir -p ~/src
 cd ~/src
-git clone https://github.com/towhaEL/KaggleFleet.git
+git clone https://github.com/totiendat5101103024/KaggleFleet.git
 cd KaggleFleet
 ```
 
@@ -327,6 +327,8 @@ The default notebook and output paths are relative to the working directory (`./
 - [Telegram Control Center and private Dashboard access](docs/telegram-control.md)
 - [Kaggle MCP integration](docs/kaggle-mcp-integration.md)
 - [REST API](docs/rest-api.md)
+- [Windows/WSL installation](docs/INSTALL_WINDOWS.md)
+- [KaggleFleet Version Labels](docs/version-labels.md)
 
 
 ## Runtime compatibility

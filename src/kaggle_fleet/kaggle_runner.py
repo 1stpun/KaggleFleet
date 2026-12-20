@@ -1519,6 +1519,16 @@ class KaggleRunner:
                 )
 
         nb_info, nb_data = self.notebook_manager.inspect_notebook(options.notebook)
+        # Re-check immediately after inspection to detect changes that occurred
+        # between the initial hash verification and reading the notebook.
+        if expected_source_hash is not None:
+            if source_candidate.is_symlink() or not source_candidate.is_file():
+                raise ValueError("Confirmed source snapshot changed during inspection.")
+            if sha256_file(source_candidate) != expected_source_hash:
+                raise ValueError(
+                    "Source snapshot hash changed during notebook inspection."
+                )
+
         cells = nb_data.get("cells") if isinstance(nb_data, dict) else None
         has_executable_code = bool(
             isinstance(cells, list)
@@ -1618,6 +1628,13 @@ class KaggleRunner:
                         "Staged kernel metadata does not match the approved run configuration."
                     )
                 staged_metadata_hash = sha256_file(metadata_path)
+
+            # Ensure the confirmed snapshot remained intact throughout staging.
+            if expected_source_hash is not None:
+                if source_candidate.is_symlink() or not source_candidate.is_file():
+                    raise ValueError("Confirmed source snapshot changed during staging.")
+                if sha256_file(source_candidate) != expected_source_hash:
+                    raise ValueError("Source snapshot hash changed during staging.")
 
             accelerator = config.normalize_accelerator(options.accelerator)
             download_dir = self.outputs_dir / slug

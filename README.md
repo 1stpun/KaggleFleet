@@ -1,13 +1,13 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/towhaEL/KaggleFleet/main/docs/images/banner.png"
+  <img src="https://raw.githubusercontent.com/totiendat5101103024/KaggleFleet/main/docs/images/banner.png"
        alt="KaggleFleet: run local Jupyter notebooks on Kaggle GPUs across your research team's own accounts" width="100%">
 </p>
 
 <p align="center">
   <a href="https://pypi.org/project/kaggle-fleet/"><img src="https://img.shields.io/pypi/v/kaggle-fleet?color=6d5dfc" alt="PyPI version"></a>
   <a href="https://pypi.org/project/kaggle-fleet/"><img src="https://img.shields.io/pypi/pyversions/kaggle-fleet" alt="Python versions"></a>
-  <a href="https://github.com/towhaEL/KaggleFleet/actions/workflows/ci.yml"><img src="https://github.com/towhaEL/KaggleFleet/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/towhaEL/KaggleFleet/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
+  <a href="https://github.com/totiendat5101103024/KaggleFleet/actions/workflows/ci.yml"><img src="https://github.com/totiendat5101103024/KaggleFleet/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/totiendat5101103024/KaggleFleet/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL-lightgrey" alt="Linux, macOS, WSL">
 </p>
 
@@ -21,11 +21,11 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#web-panel">Web panel</a> ·
   <a href="#using-kagglefleet-from-ai-agents-and-scripts">AI agents</a> ·
-  <a href="https://github.com/towhaEL/KaggleFleet/blob/main/CHANGELOG.md">Changelog</a>
+  <a href="https://github.com/totiendat5101103024/KaggleFleet/blob/main/CHANGELOG.md">Changelog</a>
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/towhaEL/KaggleFleet/main/docs/images/demo.gif"
+  <img src="https://raw.githubusercontent.com/totiendat5101103024/KaggleFleet/main/docs/images/demo.gif"
        alt="Terminal demo: list accounts and notebooks, push a notebook to a co-author's account, check status and logs, download the outputs" width="860">
 </p>
 
@@ -45,12 +45,12 @@ copying notebooks around, and tracking who ran what. KaggleFleet does that part 
 - **One machine, many co-author accounts.** Each Kaggle account lives in its own credential sandbox, so runs can go to different accounts at the same time without leaking into each other.
 - **Push, watch, collect.** Pick an account and accelerator (T4, P100, TPU or CPU), push, follow status and logs, and download the outputs when the run finishes.
 - **A web panel for the team.** Accounts, approximate GPU hours used per account this week, live job status, logs, and one-click launches.
-- **Built for AI agents.** Every CLI command has `--json` output and meaningful exit codes, and [`AGENTS.md`](https://github.com/towhaEL/KaggleFleet/blob/main/AGENTS.md) documents the workflow for coding agents.
+- **Built for AI agents.** Every CLI command has `--json` output and meaningful exit codes, and [`AGENTS.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/AGENTS.md) documents the workflow for coding agents.
 - **No runtime dependencies** besides the official `kaggle` CLI. The tool itself is pure Python standard library.
 
 | Accounts | Jobs |
 |---|---|
-| ![Accounts view](https://raw.githubusercontent.com/towhaEL/KaggleFleet/main/docs/images/panel-accounts.png) | ![Jobs view](https://raw.githubusercontent.com/towhaEL/KaggleFleet/main/docs/images/panel-jobs.png) |
+| ![Accounts view](https://raw.githubusercontent.com/totiendat5101103024/KaggleFleet/main/docs/images/panel-accounts.png) | ![Jobs view](https://raw.githubusercontent.com/totiendat5101103024/KaggleFleet/main/docs/images/panel-jobs.png) |
 
 > [!IMPORTANT]
 > KaggleFleet is for **teams of real people**, each using **their own** Kaggle account with their consent
@@ -81,7 +81,7 @@ copying notebooks around, and tracking who ran what. KaggleFleet does that part 
 
 ## Install
 
-You need Python 3.11 or newer and Kaggle CLI 2.2.5 or newer on **Linux or macOS**. On Windows, use WSL.
+You need Python 3.11 or newer and Kaggle CLI 2.2.5 or newer on **Linux or macOS**. On Windows, use WSL. Follow the [Windows/WSL installation guide](docs/INSTALL_WINDOWS.md) for setup details.
 
 ```bash
 pipx install kaggle-fleet          # recommended: isolated, puts `kfleet` on your PATH
@@ -89,7 +89,7 @@ pipx install kaggle-fleet          # recommended: isolated, puts `kfleet` on you
 pip install kaggle-fleet
 ```
 
-To try the latest unreleased code: `pipx install git+https://github.com/towhaEL/KaggleFleet.git`.
+To try the latest unreleased code: `pipx install git+https://github.com/totiendat5101103024/KaggleFleet.git`.
 
 This installs two commands, `kfleet` and its longer alias `kaggle-fleet`, and pulls in the official `kaggle` CLI.
 Kaggle CLI 2.2.5 or newer is required so version-qualified status, logs and output requests target the requested version rather than silently falling back to latest.
@@ -110,7 +110,7 @@ kfleet notebook list               # see what KaggleFleet found
 kfleet run push train.ipynb --watch
 ```
 
-To try it on something small first, push [`examples/hello_gpu.ipynb`](https://github.com/towhaEL/KaggleFleet/blob/main/examples/hello_gpu.ipynb), which reports the GPU it got.
+To try it on something small first, push [`examples/hello_gpu.ipynb`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/examples/hello_gpu.ipynb), which reports the GPU it got.
 
 With `--watch`, KaggleFleet polls the run until it finishes and then downloads the kernel's
 output files to `./outputs/<kernel-slug>/`. Without it, the push returns right away and you can
@@ -344,8 +344,9 @@ kfleet queue add 02_train_longrun.ipynb --account alice --max-chains 3 --long-ru
 (the latter is Kaggle's hard timeout and can kill a notebook before it saves its checkpoint). The current
 cooperative budget is 11 hours for CPU/GPU and 8 hours for TPU; the TPU value and the notebook's
 20-minute finalization reserve are conservative provisional settings that must be reviewed against a
-live Spike. Long-Run currently requires a CLI-backed account because the MCP ZIP-only output path cannot
-validate and restore the complete checkpoint bundle. Use the supplied E10 template or explicitly port a
+live Spike. Long-Run currently requires a CLI-backed account because the MCP output path does not
+assemble, extract, or validate the complete checkpoint bundle. The MCP adapter can retrieve
+selected regular files but does not extract ZIP archives. Use the supplied E10 template or explicitly port a
 notebook to the Long-Run manifest/checkpoint contract; arbitrary notebooks are not auto-detected.
 
 **Live Kaggle validation is still required before relying on Long-Run.** In particular, the same-slug
@@ -532,7 +533,7 @@ machine, prefer an SSH tunnel over exposing it:
 ssh -L 8080:127.0.0.1:8080 your-gpu-box     # then open http://127.0.0.1:8080 locally
 ```
 
-The panel is backed by a small JSON REST API, documented in [`docs/rest-api.md`](https://github.com/towhaEL/KaggleFleet/blob/main/docs/rest-api.md).
+The panel is backed by a small JSON REST API, documented in [`docs/rest-api.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/docs/rest-api.md).
 
 ## Using KaggleFleet from AI agents and scripts
 
@@ -571,7 +572,7 @@ claude mcp add kaggle-fleet -- kfleet mcp --notebooks-dir ./notebooks
 
 Or in a client's JSON config: `{"mcpServers": {"kaggle-fleet": {"command": "kfleet", "args": ["mcp"]}}}`.
 
-[`AGENTS.md`](https://github.com/towhaEL/KaggleFleet/blob/main/AGENTS.md) is a guide written for coding agents such as Claude Code or Codex:
+[`AGENTS.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/AGENTS.md) is a guide written for coding agents such as Claude Code or Codex:
 the workflow, the JSON shapes, how to pick an account with spare GPU quota, and what not to do.
 Copy it, or link to it, from your research repo's own `AGENTS.md` / `CLAUDE.md`.
 
@@ -607,7 +608,7 @@ When the Kaggle CLI refreshes an OAuth token, the new token is copied back into 
 leaking from another account would be caught instead of passing silently.
 
 Credentials are stored **unencrypted** on disk and protected only by file permissions, the same way
-the Kaggle CLI stores them. Run KaggleFleet on a machine you trust. See [`SECURITY.md`](https://github.com/towhaEL/KaggleFleet/blob/main/SECURITY.md).
+the Kaggle CLI stores them. Run KaggleFleet on a machine you trust. See [`SECURITY.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/SECURITY.md).
 
 ## CLI reference
 
@@ -648,7 +649,7 @@ Run `kfleet <command> <subcommand> --help` for every option.
 ## Development
 
 ```bash
-git clone https://github.com/towhaEL/KaggleFleet.git
+git clone https://github.com/totiendat5101103024/KaggleFleet.git
 cd KaggleFleet
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
@@ -658,18 +659,18 @@ ruff check src tests
 ```
 
 The test suite never contacts Kaggle: the `kaggle` CLI is mocked or replaced with a fake script.
-See [`CONTRIBUTING.md`](https://github.com/towhaEL/KaggleFleet/blob/main/CONTRIBUTING.md).
+See [`CONTRIBUTING.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/CONTRIBUTING.md).
 
 ## Contributing and releases
 
 Bug reports, feature ideas and pull requests are welcome. Please read
-[`CONTRIBUTING.md`](https://github.com/towhaEL/KaggleFleet/blob/main/CONTRIBUTING.md) first, and report
-security issues privately as described in [`SECURITY.md`](https://github.com/towhaEL/KaggleFleet/blob/main/SECURITY.md).
+[`CONTRIBUTING.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/CONTRIBUTING.md) first, and report
+security issues privately as described in [`SECURITY.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/SECURITY.md).
 
-Releases are listed on the [GitHub releases page](https://github.com/towhaEL/KaggleFleet/releases) and
+Releases are listed on the [GitHub releases page](https://github.com/totiendat5101103024/KaggleFleet/releases) and
 [PyPI](https://pypi.org/project/kaggle-fleet/). Maintainers: see
-[`docs/RELEASING.md`](https://github.com/towhaEL/KaggleFleet/blob/main/docs/RELEASING.md).
+[`docs/RELEASING.md`](https://github.com/totiendat5101103024/KaggleFleet/blob/main/docs/RELEASING.md).
 
 ## License
 
-[MIT](https://github.com/towhaEL/KaggleFleet/blob/main/LICENSE)
+[MIT](https://github.com/totiendat5101103024/KaggleFleet/blob/main/LICENSE)
