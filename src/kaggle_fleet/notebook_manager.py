@@ -113,38 +113,40 @@ class NotebookManager:
         notebooks_dir: Path | None = None,
         staging_dir: Path | None = None,
     ) -> None:
-        self.notebooks_dir = Path(notebooks_dir or config.DEFAULT_NOTEBOOKS_DIR).resolve()
+        self.notebooks_dir = Path(notebooks_dir or config.DEFAULT_NOTEBOOKS_DIR).expanduser().resolve()
         self.staging_dir = Path(staging_dir or config.STAGING_DIR).resolve()
         self.staging_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
 
+    def set_notebooks_dir(self, directory: str | Path) -> Path:
+        """Validate and switch the active notebook discovery directory."""
+        candidate = Path(directory).expanduser().resolve(strict=True)
+        if not candidate.is_dir():
+            raise NotADirectoryError(f"Notebook path is not a directory: {candidate}")
+        self.notebooks_dir = candidate
+        return candidate
+
     @staticmethod
     def derive_slug(filename_or_title: str) -> str:
-        """Derive a clean, valid Kaggle kernel slug (lowercase alphanumeric and hyphens)."""
-        stem = Path(filename_or_title).stem
+        """Derive Kaggle's title-linked slug without adding title-diverging prefixes."""
+        value = str(filename_or_title)
+        stem = Path(value).stem if value.lower().endswith(".ipynb") else value
         cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", stem).strip("-").lower()
         if not cleaned:
-            cleaned = "kaggle-notebook"
-        # Prefix slugs that start with a digit (e.g. "00_data_prep") so they read
-        # well on Kaggle; derive_title() adds the same prefix so the title
-        # still resolves to the slug. Set KAGGLE_FLEET_SLUG_PREFIX per project.
-        if cleaned[0].isdigit():
-            cleaned = f"{config.SLUG_PREFIX}-{cleaned}"
-        elif len(cleaned) < 5:
-            cleaned = f"run-{cleaned}"
-        return cleaned[:68]
+            raise ValueError("Notebook filename/title must contain ASCII letters or digits.")
+        # Kaggle kernel slugs are limited to 50 characters. Keep the
+        # filename/title normalization aligned with validate_slug().
+        return cleaned[:50].rstrip("-")
 
     @staticmethod
     def derive_title(filename: str, first_header: str | None = None) -> str:
-        """Derive a human-readable title from markdown header or filename."""
-        if first_header:
-            return first_header.strip()
-        stem = Path(filename).stem
-        parts = stem.replace("_", " ").replace("-", " ").split()
-        capitalized = " ".join(p.capitalize() if not p.isupper() else p for p in parts)
-        if stem[:1].isdigit():
-            prefix = config.SLUG_PREFIX
-            return f"{prefix.upper() if len(prefix) <= 3 else prefix.capitalize()} {capitalized}"
-        return capitalized
+        """Use the notebook filename (without .ipynb) as its display title.
+
+        Markdown headings are intentionally ignored so the displayed title,
+        default Kaggle kernel title, and filename-derived slug stay aligned.
+        ``first_header`` remains accepted for compatibility with older callers.
+        """
+        del first_header
+        return Path(filename).stem
 
     def inspect_notebook(self, notebook_path: str | Path) -> tuple[NotebookInfo, dict[str, Any]]:
         """Inspect a local .ipynb notebook file without external libraries."""
@@ -197,7 +199,7 @@ class NotebookManager:
         stat = path.stat()
         file_size = stat.st_size
         import datetime
-        mtime = datetime.datetime.fromtimestamp(stat.st_mtime, datetime.timezone.utc).isoformat()
+        mtime = datetime.datetime.fromtimestamp(stat.st_mtime, datetime.UTC).isoformat()
 
         info = NotebookInfo(
             name=path.name,
@@ -220,15 +222,44 @@ class NotebookManager:
             return []
 
         results: list[NotebookInfo] = []
-        for file in sorted(target_dir.glob("*.ipynb")):
-            if file.name.startswith(".") or ".ipynb_checkpoints" in str(file):
+        for file in sorted(target_dir.rglob("*.ipynb")):
+            try:
+                resolved_file = file.resolve(strict=True)
+                resolved_file.relative_to(target_dir)
+                relative = file.relative_to(target_dir)
+            except (OSError, ValueError):
+                # Ignore broken links and symlinks that point outside the selected root.
+                continue
+            if (file.name.startswith(".")
+                    or ".ipynb_checkpoints" in relative.parts
+                    or any(part.casefold() == "_backup" for part in relative.parts[:-1])
+                    or any(part.startswith(".") for part in relative.parts[:-1])):
                 continue
             try:
-                info, _ = self.inspect_notebook(file)
+                info, _ = self.inspect_notebook(resolved_file)
+                info.relative_path = relative.as_posix()
                 results.append(info)
             except Exception:
                 continue
         return results
+
+    def find_slug_collisions(
+        self, slug: str, notebook_path: str | Path
+    ) -> list[NotebookInfo]:
+        """Return other notebooks under the active root that resolve to ``slug``."""
+        target = Path(notebook_path).expanduser().resolve()
+        try:
+            target.relative_to(self.notebooks_dir.resolve())
+        except ValueError:
+            # External notebooks do not participate in this workspace's collision set.
+            return []
+
+        collisions: list[NotebookInfo] = []
+        for candidate in self.list_notebooks():
+            candidate_path = Path(candidate.path).resolve()
+            if candidate_path != target and candidate.slug == slug:
+                collisions.append(candidate)
+        return collisions
 
     def generate_kernel_metadata(
         self,
@@ -237,8 +268,14 @@ class NotebookManager:
         notebook_path: Path,
     ) -> dict[str, Any]:
         """Generate clean, official Kaggle kernel-metadata.json dictionary."""
-        slug = options.slug or self.derive_slug(notebook_path.name)
-        title = options.title or self.derive_title(notebook_path.name)
+        title = options.title or options.slug or self.derive_title(notebook_path.name)
+        slug = options.slug or self.derive_slug(title)
+        expected_slug = self.derive_slug(title)
+        if slug != expected_slug:
+            raise ValueError(
+                f"Kernel title '{title}' maps to slug '{expected_slug}', not '{slug}'. "
+                "Keep the Kaggle title and slug aligned."
+            )
         kernel_id = f"{account.username}/{slug}"
 
         accelerator = config.normalize_accelerator(options.accelerator)
@@ -251,7 +288,7 @@ class NotebookManager:
             "code_file": notebook_path.name,
             "language": "python",
             "kernel_type": "notebook",
-            "is_private": "true",
+            "is_private": "false",
             "enable_gpu": "true" if is_gpu else "false",
             "enable_tpu": "true" if is_tpu else "false",
             "enable_internet": "true" if options.enable_internet else "false",

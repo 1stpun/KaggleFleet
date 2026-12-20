@@ -138,9 +138,9 @@ def quota_reset_schedule() -> tuple[int, int, int]:
 
 def quota_window(now=None):
     """(start of the current quota week, next reset) as aware UTC datetimes."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta, UTC
 
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     weekday, hour, minute = quota_reset_schedule()
     last = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     last -= timedelta(days=(now.weekday() - weekday) % 7)

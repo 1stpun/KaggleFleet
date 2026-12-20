@@ -34,6 +34,10 @@ class TestNotificationApi(WebBase):
         code, data = self.api.dispatch("GET", "/api/notifications")
         self.assertEqual((code, data["channels"]), (200, []))
         self.assertTrue(data["command_allowed"])
+        self.assertTrue({
+            "QUEUE_ADDED", "PUSHED", "SUBMISSION_UNKNOWN", "EXTERNAL_RUN_DETECTED",
+            "KAGGLE_QUEUED", "RUNNING"
+        }.issubset(set(data["available_events"])))
 
         code, data = self.api.dispatch("POST", "/api/notifications/telegram",
                                        body_data={"bot_token": TOKEN, "chat_id": "42"})
@@ -185,7 +189,12 @@ class TestDatasetAndReportApi(WebBase):
         code, data = self.api.dispatch("POST", "/api/watchdog/digest", body_data={})
         self.assertEqual(code, 200)
         self.assertFalse(data["sent"])
-        self.assertIn("Unused this week", data["message"])
+        self.assertIn(
+            "Actual Kaggle GPU quota is unavailable for all 2 account(s)",
+            data["message"],
+        )
+        self.assertIn("no fleet estimate was substituted", data["message"])
+        self.assertNotIn("Unused this week", data["message"])
         self.runner.notifier = None
         code, data = self.api.dispatch("POST", "/api/watchdog/digest", body_data={"send": True})
         self.assertEqual(code, 409)

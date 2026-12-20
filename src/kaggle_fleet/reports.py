@@ -13,7 +13,7 @@ import html
 import io
 import json
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -30,6 +30,7 @@ _STATUS_KEYS = {
     JobStatus.DOWNLOADED: "downloaded",
     JobStatus.ERROR: "error",
     JobStatus.CANCELLED: "cancelled",
+    JobStatus.SUBMITTED: "submitted",
     JobStatus.RUNNING: "running",
     JobStatus.QUEUED: "queued",
 }
@@ -48,7 +49,7 @@ def _parse_ts(ts: str | None) -> datetime | None:
         dt = datetime.fromisoformat(ts)
     except ValueError:
         return None
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
 def parse_since(since: str | None, now: datetime) -> datetime | None:
@@ -102,7 +103,7 @@ def build_usage_report(runner: KaggleRunner, since: str | None = None,
     is execution time from Kaggle's logs; their difference
     (`avg_overhead_seconds`) is time spent queued on Kaggle plus polling delay.
     """
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     since_dt = parse_since(since, now)
     quota = quota_info(now)
     usage = runner.gpu_usage_by_account(now)

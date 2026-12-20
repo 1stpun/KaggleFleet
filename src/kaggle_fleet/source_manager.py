@@ -14,7 +14,7 @@ import re
 import shutil
 import stat
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 
 from . import config
@@ -427,5 +427,5 @@ class SourceManager:
             "conflict": bool(reasons),
             "reasons": reasons,
             "requires_explicit_source": len(available) > 1,
-            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "checked_at": datetime.now(UTC).isoformat(),
         }

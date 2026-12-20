@@ -119,7 +119,7 @@ class StorageEngine:
         blocking: bool = True,
     ) -> Iterator[bool]:
         """Acquire a safe, process-wide lock identified by a hashed key."""
-        if namespace not in {"reservation", "target"}:
+        if namespace not in {"reservation", "target", "notification"}:
             raise ValueError("Unsupported lock namespace.")
         clean_key = str(key or "").strip()
         if not clean_key:
@@ -210,6 +210,20 @@ class StorageEngine:
             separators=(",", ":"),
         )
         with self._named_lock("target", key, blocking=blocking) as acquired:
+            yield acquired
+
+    @contextmanager
+    def notification_lock(
+        self,
+        event_key: str,
+        *,
+        blocking: bool = True,
+    ) -> Iterator[bool]:
+        """Serialize delivery attempts for one notification across processes."""
+        clean_key = str(event_key or "").strip()
+        if not clean_key:
+            raise ValueError("Notification event key must not be empty.")
+        with self._named_lock("notification", clean_key, blocking=blocking) as acquired:
             yield acquired
 
     def _ensure_init(self) -> None:
@@ -497,6 +511,19 @@ class StorageEngine:
                     raise RuntimeError(
                         f"State file has an invalid job record at index {index}: "
                         "'status' is not a recognized job state."
+                    )
+
+                run_origin = job.get("run_origin", "kagglefleet")
+                if run_origin not in ("kagglefleet", "external"):
+                    raise RuntimeError(
+                        f"State file has an invalid job record at index {index}: "
+                        "'run_origin' is not recognized."
+                    )
+                external_run_key = job.get("external_run_key")
+                if external_run_key is not None and not isinstance(external_run_key, str):
+                    raise RuntimeError(
+                        f"State file has an invalid job record at index {index}: "
+                        "'external_run_key' must be text or null."
                     )
 
                 notebook_id = job.get("notebook_id")

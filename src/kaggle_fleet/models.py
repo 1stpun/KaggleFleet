@@ -5,13 +5,13 @@ Data models and schemas for KaggleFleet.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from typing import Any
 
 
 def utc_now_iso() -> str:
     """Returns current UTC time in ISO 8601 format."""
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 class JobStatus:
@@ -128,6 +128,7 @@ class RunOptions:
     strip_outputs: bool = False
     force: bool = False
     params: dict[str, Any] = field(default_factory=dict)   # injected into the staged notebook
+    version_label: str | None = None  # KaggleFleet display label; not sent to Kaggle
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -139,6 +140,7 @@ class RunOptions:
             account_id=data.get("account_id"),
             title=data.get("title"),
             slug=data.get("slug"),
+            version_label=data.get("version_label"),
             accelerator=data.get("accelerator", "NvidiaTeslaT4"),
             enable_gpu=data.get("enable_gpu", True),
             enable_tpu=data.get("enable_tpu", False),
@@ -175,6 +177,7 @@ class JobRecord:
     model_sources: list[str] = field(default_factory=list)
     status: str = JobStatus.SUBMITTED
     created_at: str = field(default_factory=utc_now_iso)
+    submitted_at: str | None = None
     started_at: str | None = None
     completed_at: str | None = None
     runtime_seconds: float | None = None   # execution time reported by Kaggle's logs
@@ -204,10 +207,47 @@ class JobRecord:
     execution_mode: str = ExecutionMode.SAVE_AND_RUN_ALL
     confirmed_at: str | None = None
     last_checked_at: str | None = None
+    queued_at: str | None = None          # first time Kaggle confirmed this exact run was QUEUED
     status_uncertain: bool = False
+    # Last successful status observation is retained separately from poll attempts.
+    # This lets a temporary MCP outage preserve a known state without pretending
+    # that the failed poll confirmed the current remote state.
+    status_observed_at: str | None = None
+    status_observed_source: str | None = None  # operator, mcp, legacy, guarded CLI, or pinned CLI
+    status_observed_version: str | None = None
+    status_poll_error: str | None = None
+    status_poll_failures: int = 0
+    status_poll_next_at: str | None = None
+    notification_events: list[str] = field(default_factory=list)
     submission_phase: str | None = None
     push_invoked_at: str | None = None
     reservation_id: str | None = None
+    # `kagglefleet` runs originate in this app; `external` runs were launched on Kaggle.
+    run_origin: str = "kagglefleet"
+    # Normalized Kaggle lastRunTime used to bind external status/log/output reads.
+    external_run_key: str | None = None
+    # True when Kaggle has confirmed a newer latest-run key for this kernel.
+    # Such a record remains in history but must not be polled or reserve a slot.
+    external_run_superseded: bool = False
+    version_label: str | None = None  # KaggleFleet display label; not sent to Kaggle
+    # Exact-version queued restart lifecycle. Old records default to no restart state.
+    restart_state: str | None = None
+    restart_mode: str | None = None
+    restart_requested_at: str | None = None
+    restart_cancel_request_started_at: str | None = None
+    restart_cancel_request_accepted_at: str | None = None
+    restart_cancel_acknowledged_at: str | None = None
+    # Number of exact-version cancellation requests issued for this restart
+    # generation. Older persisted records infer the first attempt from the
+    # existing request-start timestamp.
+    restart_cancel_attempts: int = 0
+    restart_queue_item_id: str | None = None
+    restart_job_id: str | None = None
+    restart_error: str | None = None
+    restart_parent_job_id: str | None = None
+    restart_root_job_id: str | None = None
+    restart_generation: int = 0
+    auto_restart_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -223,6 +263,7 @@ class JobRecord:
             title=data.get("title", ""),
             notebook_path=data.get("notebook_path", ""),
             staging_path=data.get("staging_path", ""),
+            version_label=data.get("version_label"),
             accelerator=data.get("accelerator", "NvidiaTeslaT4"),
             enable_gpu=data.get("enable_gpu", True),
             enable_internet=data.get("enable_internet", True),
@@ -232,6 +273,7 @@ class JobRecord:
             model_sources=data.get("model_sources", []),
             status=data.get("status", JobStatus.SUBMITTED),
             created_at=data.get("created_at") or utc_now_iso(),
+            submitted_at=data.get("submitted_at"),
             started_at=data.get("started_at"),
             completed_at=data.get("completed_at"),
             runtime_seconds=data.get("runtime_seconds"),
@@ -261,12 +303,58 @@ class JobRecord:
             execution_mode=data.get("execution_mode", ExecutionMode.SAVE_AND_RUN_ALL),
             confirmed_at=data.get("confirmed_at"),
             last_checked_at=data.get("last_checked_at"),
+            queued_at=data.get("queued_at"),
             status_uncertain=bool(data.get("status_uncertain", False)),
+            status_observed_at=data.get("status_observed_at"),
+            status_observed_source=data.get("status_observed_source"),
+            status_observed_version=data.get("status_observed_version"),
+            status_poll_error=data.get("status_poll_error"),
+            status_poll_failures=max(0, int(data.get("status_poll_failures", 0) or 0)),
+            status_poll_next_at=data.get("status_poll_next_at"),
+            notification_events=list(data.get("notification_events") or []),
             submission_phase=data.get("submission_phase"),
             push_invoked_at=data.get("push_invoked_at"),
             reservation_id=data.get("reservation_id"),
+            run_origin=data.get("run_origin", "kagglefleet"),
+            external_run_key=data.get("external_run_key"),
+            external_run_superseded=bool(data.get("external_run_superseded", False)),
+            restart_state=data.get("restart_state"),
+            restart_mode=data.get("restart_mode"),
+            restart_requested_at=data.get("restart_requested_at"),
+            restart_cancel_request_started_at=data.get("restart_cancel_request_started_at"),
+            restart_cancel_request_accepted_at=data.get("restart_cancel_request_accepted_at"),
+            restart_cancel_acknowledged_at=data.get("restart_cancel_acknowledged_at"),
+            restart_cancel_attempts=max(
+                0,
+                int(data.get("restart_cancel_attempts", 0) or 0),
+                1 if data.get("restart_cancel_request_started_at") else 0,
+            ),
+            restart_queue_item_id=data.get("restart_queue_item_id"),
+            restart_job_id=data.get("restart_job_id"),
+            restart_error=data.get("restart_error"),
+            restart_parent_job_id=data.get("restart_parent_job_id"),
+            restart_root_job_id=data.get("restart_root_job_id"),
+            restart_generation=int(data.get("restart_generation", 0) or 0),
+            auto_restart_count=int(data.get("auto_restart_count", 0) or 0),
         )
 
+
+def has_acknowledged_kernel_version(job: JobRecord) -> bool:
+    """Return whether Kaggle acknowledged an exact version for this job.
+
+    Submission identity and subsequent status freshness are separate facts.
+    A transient status-poll failure must not erase a durable push acknowledgement
+    or make an otherwise identified version block every later version. An
+    unacknowledged submission or operator-inferred version remains fenced.
+    """
+    version = str(job.remote_version_after or "").strip()
+    return bool(
+        job.submission_phase == "acknowledged"
+        and job.remote_version_source == "push_ack"
+        and version.isascii()
+        and version.isdigit()
+        and int(version) > 0
+    )
 
 
 @dataclass
@@ -417,6 +505,16 @@ class QueueItem:
     chain_parent: str | None = None         # item or job id of the previous chunk
     chain_stop_file: str | None = None      # skip later chunks once a chunk writes this file
     chain_stopped: bool = False             # SKIPPED because the chain finished early
+    long_run: bool = False                  # manifest-gated, checkpoint-aware chain
+    long_run_guard: bool = False            # internal final-manifest gate; never pushes to Kaggle
+    long_run_experiment_id: str | None = None
+    long_run_config_hash: str | None = None
+    notebook_id: str | None = None          # preserve controller target identity on restart
+    expected_source_hash: str | None = None # verify immutable source snapshot on restart
+    restart_parent_job_id: str | None = None
+    restart_root_job_id: str | None = None
+    restart_generation: int = 0
+    auto_restart_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -448,4 +546,14 @@ class QueueItem:
             chain_parent=data.get("chain_parent"),
             chain_stop_file=data.get("chain_stop_file"),
             chain_stopped=bool(data.get("chain_stopped", False)),
+            long_run=bool(data.get("long_run", False)),
+            long_run_guard=bool(data.get("long_run_guard", False)),
+            long_run_experiment_id=data.get("long_run_experiment_id"),
+            long_run_config_hash=data.get("long_run_config_hash"),
+            notebook_id=data.get("notebook_id"),
+            expected_source_hash=data.get("expected_source_hash"),
+            restart_parent_job_id=data.get("restart_parent_job_id"),
+            restart_root_job_id=data.get("restart_root_job_id"),
+            restart_generation=int(data.get("restart_generation", 0) or 0),
+            auto_restart_count=int(data.get("auto_restart_count", 0) or 0),
         )

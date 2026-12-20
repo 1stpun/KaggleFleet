@@ -151,6 +151,50 @@ def test_invalid_account_blocks_preflight(preflight_env):
     )
 
 
+def test_local_notebooks_with_same_basename_have_distinct_preflight_ids(preflight_env):
+    env = preflight_env
+    first_nested = env["tmp"] / "current" / "dataset-a" / "train.ipynb"
+    second_nested = env["tmp"] / "current" / "dataset-b" / "train.ipynb"
+    payload = {
+        "cells": [{"cell_type": "code", "metadata": {}, "source": ["print('ok')"]}],
+        "metadata": {},
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+    for path in (first_nested, second_nested):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    first_entry, _ = env["preflight"].resolve(str(first_nested))
+    second_entry, _ = env["preflight"].resolve(str(second_nested))
+
+    assert first_entry.notebook_id == "local:dataset-a/train.ipynb"
+    assert second_entry.notebook_id == "local:dataset-b/train.ipynb"
+    assert first_entry.notebook_id != second_entry.notebook_id
+
+    env["runner"].save_job(JobRecord(
+        id="job_dataset_a_live",
+        account_id=env["account"].id,
+        username=env["account"].username,
+        kernel_slug="train-dataset-a",
+        kernel_id=f"{env['account'].username}/train-dataset-a",
+        title="train-dataset-a",
+        notebook_path=str(first_nested),
+        staging_path="",
+        notebook_id=first_entry.notebook_id,
+        status=JobStatus.RUNNING,
+    ))
+
+    # A distinct title/slug gives the second file its own Kaggle kernel target.
+    result = env["preflight"].run(
+        str(second_nested),
+        slug="train-dataset-b",
+    )
+    active_check = next(check for check in result.checks if check.name == "active_run")
+    assert active_check.status == "pass", result.to_dict()
+    assert result.existing_run_id is None
+
+
 def test_active_run_blocks_duplicate_target(preflight_env):
     env = preflight_env
     env["runner"].save_job(JobRecord(
@@ -170,6 +214,44 @@ def test_active_run_blocks_duplicate_target(preflight_env):
 
     assert not result.can_run
     assert result.existing_run_id == "job_live"
+
+
+def test_active_run_for_another_notebook_does_not_block_preflight(preflight_env):
+    env = preflight_env
+    second_path = env["tmp"] / "current" / "another.ipynb"
+    second_path.write_text(
+        json.dumps({
+            "cells": [{"cell_type": "code", "metadata": {}, "source": ["print('second')"]}],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5,
+        }),
+        encoding="utf-8",
+    )
+    second_entry = env["registry"].register(
+        owner_type=OwnerType.PERSONAL,
+        source_mode=SourceMode.LOCAL_WORKSPACE,
+        local_path=second_path,
+    )
+    env["runner"].save_job(JobRecord(
+        id="job_first_notebook_live",
+        account_id=env["account"].id,
+        username=env["account"].username,
+        kernel_slug="first-notebook",
+        kernel_id=f"{env['account'].username}/first-notebook",
+        title="first-notebook",
+        notebook_path=str(env["notebook"]),
+        staging_path="",
+        notebook_id=env["entry"].notebook_id,
+        status=JobStatus.RUNNING,
+    ))
+
+    result = env["preflight"].run(second_entry.notebook_id)
+
+    active_check = next(check for check in result.checks if check.name == "active_run")
+    assert active_check.status == "pass", result.to_dict()
+    assert result.existing_run_id is None
+    assert result.can_run, result.to_dict()
 
 
 def test_unknown_job_blocks_preflight(preflight_env):

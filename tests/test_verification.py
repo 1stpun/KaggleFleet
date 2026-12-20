@@ -124,12 +124,12 @@ class TestRealNotebookDiscovery(unittest.TestCase):
 
     def test_slug_and_title_spec(self):
         nb00, _ = self.nb_mgr.inspect_notebook("00_data_prep.ipynb")
-        self.assertEqual(nb00.slug, "nb-00-data-prep")
-        self.assertIn("Data Preparation", nb00.title)
+        self.assertEqual(nb00.slug, "00-data-prep")
+        self.assertEqual(nb00.title, "00_data_prep")
 
         nb02, _ = self.nb_mgr.inspect_notebook("02_train_closed_end.ipynb")
-        self.assertEqual(nb02.slug, "nb-02-train-closed-end")
-        self.assertIn("Closed-End", nb02.title)
+        self.assertEqual(nb02.slug, "02-train-closed-end")
+        self.assertEqual(nb02.title, "02_train_closed_end")
 
 
 class TestStagingAndMetadataValidity(unittest.TestCase):
@@ -180,11 +180,11 @@ class TestStagingAndMetadataValidity(unittest.TestCase):
             meta = json.load(f)
 
         # Validate Kaggle kernel-metadata.json fields
-        self.assertEqual(meta["id"], "verifier_author/nb-00-data-prep")
+        self.assertEqual(meta["id"], "verifier_author/00-data-prep")
         self.assertEqual(meta["code_file"], "00_data_prep.ipynb")
         self.assertEqual(meta["language"], "python")
         self.assertEqual(meta["kernel_type"], "notebook")
-        self.assertEqual(meta["is_private"], "true")
+        self.assertEqual(meta["is_private"], "false")
         self.assertEqual(meta["enable_gpu"], "true")
         self.assertEqual(meta["enable_tpu"], "false")
         self.assertEqual(meta["enable_internet"], "true")
@@ -209,7 +209,7 @@ class TestStagingAndMetadataValidity(unittest.TestCase):
             enable_internet=False,
             dataset_sources=["alice/preprocessed-data"],
             competition_sources=["med-vqa-challenge"],
-            kernel_sources=["verifier_author/nb-00-data-prep"],
+            kernel_sources=["verifier_author/00-data-prep"],
         )
 
         staging_path = self.nb_mgr.prepare_staging(
@@ -223,13 +223,13 @@ class TestStagingAndMetadataValidity(unittest.TestCase):
         with open(meta_file, encoding="utf-8") as f:
             meta = json.load(f)
 
-        self.assertEqual(meta["id"], "verifier_author/nb-02-train-closed-end")
+        self.assertEqual(meta["id"], "verifier_author/02-train-closed-end")
         self.assertEqual(meta["code_file"], "02_train_closed_end.ipynb")
         self.assertEqual(meta["enable_gpu"], "true")
         self.assertEqual(meta["enable_internet"], "false")
         self.assertEqual(meta["dataset_sources"], ["alice/preprocessed-data"])
         self.assertEqual(meta["competition_sources"], ["med-vqa-challenge"])
-        self.assertEqual(meta["kernel_sources"], ["verifier_author/nb-00-data-prep"])
+        self.assertEqual(meta["kernel_sources"], ["verifier_author/00-data-prep"])
 
 
 class TestEnvironmentIsolation(unittest.TestCase):

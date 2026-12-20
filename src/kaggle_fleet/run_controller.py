@@ -21,7 +21,7 @@ from __future__ import annotations
 import re
 import secrets
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from typing import Any, Protocol
 
 from . import config
@@ -31,12 +31,13 @@ from .models import (
     JobRecord,
     JobStatus,
     RunOptions,
+    has_acknowledged_kernel_version,
     SourceMode,
     utc_now_iso,
 )
 from .preflight import Check, PreflightChecker
 from .registry import NotebookRegistry
-from .source_manager import SourceManager
+from .source_manager import SourceManager, sha256_file
 from .notebook_manager import validate_params
 from .storage import StorageEngine
 
@@ -160,6 +161,7 @@ class SaveAndRunAllController:
         max_runtime: int | None = None,
         title: str | None = None,
         slug: str | None = None,
+        version_label: str | None = None,
         enable_internet: bool = True,
         competition_sources: list[str] | None = None,
         kernel_sources: list[str] | None = None,
@@ -199,6 +201,19 @@ class SaveAndRunAllController:
             raise ControllerError("enable_internet must be a boolean.")
         if not isinstance(auto_download, bool):
             raise ControllerError("auto_download must be a boolean.")
+        if version_label is not None:
+            if not isinstance(version_label, str):
+                raise ControllerError("version_label must be a string.")
+            version_label = version_label.strip() or None
+            if version_label and len(version_label) > 50:
+                raise ControllerError("Version label must be 50 characters or fewer.")
+            has_control_chars = version_label and any(
+                ord(ch) < 32 or ord(ch) == 127 for ch in version_label
+            )
+            if has_control_chars:
+                raise ControllerError(
+                    "Version label must not contain control characters."
+                )
         if auto_download:
             raise ControllerError(
                 "Automatic output download is not available in this Controller flow. "
@@ -216,23 +231,86 @@ class SaveAndRunAllController:
                     f"1 and {config.KAGGLE_SESSION_LIMIT_SECONDS}."
                 )
 
+        requested_slug = slug
+        if requested_slug is None and title:
+            requested_slug = self.runner.notebook_manager.derive_slug(title)
+
+        # A local notebook is a reusable Kaggle kernel identity. Launches with
+        # different parameters or source snapshots create new Kaggle versions
+        # on this same slug; the Job ID and version acknowledgement identify
+        # each execution independently.
+        variant_source_hash: str | None = None
+        default_title: str | None = None
+        effective_slug: str | None = None
+        effective_title: str | None = None
+        allow_parallel_variants = False
+        try:
+            resolved_entry, resolved_path = self.preflight.resolve(notebook_ref)
+            selected_source = self.preflight.source_manager.choose_source(
+                resolved_entry, source_mode
+            )
+            if selected_source == SourceMode.LOCAL_WORKSPACE and resolved_path:
+                variant_source_hash = sha256_file(resolved_path)
+                source_info, _ = self.runner.notebook_manager.inspect_notebook(resolved_path)
+                default_title = source_info.title
+                allow_parallel_variants = True
+                custom_title = bool(
+                    isinstance(title, str)
+                    and title.strip()
+                    and title.strip() != default_title
+                )
+                if slug is None:
+                    base_title = title if custom_title else (default_title or title)
+                    if base_title:
+                        effective_slug = self.runner.notebook_manager.derive_slug(base_title)
+                        effective_title = base_title
+                        requested_slug = effective_slug
+        except Exception:
+            # Let the normal preflight path report source/registry errors. A
+            # failed source resolution must not be hidden by slug handling.
+            variant_source_hash = None
+            allow_parallel_variants = False
+
         report = self.preflight.run(
             notebook_ref,
             account_id=account_id,
             source_mode=source_mode,
             accelerator=accelerator,
             dataset_sources=dataset_sources,
-            slug=slug,
+            slug=requested_slug,
+            allow_parallel_variants=allow_parallel_variants,
+            params=params,
         )
+
+        if (
+            variant_source_hash
+            and report.source is not None
+            and report.source.source_hash != variant_source_hash
+        ):
+            raise ControllerError(
+                "The notebook changed while preflight was being prepared. "
+                "Run preflight again so the kernel identity matches the confirmed source."
+            )
+
+        if report.local_path and report.source_mode != SourceMode.KAGGLE_REMOTE:
+            source_info, _ = self.runner.notebook_manager.inspect_notebook(report.local_path)
+            default_title = source_info.title
+        else:
+            default_title = (
+                report.kernel_id.rsplit("/", 1)[-1]
+                if report.kernel_id else "kaggle-notebook"
+            )
+        # The notebook title/slug remains stable across Save & Run All versions.
+        if effective_slug is None:
+            effective_title = title or (slug if slug else default_title)
+            effective_slug = requested_slug or self.runner.notebook_manager.derive_slug(effective_title)
 
         options = RunOptions(
             notebook=report.local_path or "",
             account_id=report.account_id,
-            title=title,
-            slug=slug or (
-                report.kernel_id.rsplit("/", 1)[-1]
-                if report.kernel_id else None
-            ),
+            title=effective_title,
+            slug=effective_slug,
+            version_label=version_label,
             accelerator=report.accelerator,
             enable_gpu=report.accelerator != "None",
             enable_tpu=report.accelerator.startswith("Tpu"),
@@ -278,6 +356,13 @@ class SaveAndRunAllController:
                 "no_code",
                 "large_outputs",
                 "params_invalid",
+                "kernel_identity_mismatch",
+                "slug_collision",
+                "account_busy",
+                "accelerator_hardware_unknown",
+                "quota_exhausted",
+                "quota_low",
+                "quota_unverified",
             }
             for item in runner_checks:
                 if item.get("code") not in relevant_codes:
@@ -305,7 +390,7 @@ class SaveAndRunAllController:
             payload["error"] = "No verified local source snapshot is available."
             return payload
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         record = {
             "confirmation_id": f"cfm_{uuid.uuid4().hex[:16]}",
             "token": f"kf_{secrets.token_urlsafe(24)}",
@@ -315,6 +400,7 @@ class SaveAndRunAllController:
             "account_id": report.account_id,
             "auto_routed": report.auto_routed,
             "kernel_id": report.kernel_id,
+            "allow_parallel_versions": allow_parallel_variants,
             "source_mode": report.source_mode,
             "source_hash": report.source.source_hash,
             "local_path": report.local_path,
@@ -422,6 +508,21 @@ class SaveAndRunAllController:
                 accelerator=record.get("options", {}).get("accelerator"),
                 max_runtime=record.get("max_runtime"),
             )
+            if job.submission_phase == "blocked_account_capacity":
+                message = job.error_message or (
+                    "The Kaggle account has no free accelerator session. "
+                    "This run was not submitted; prepare a new confirmation after "
+                    "a session becomes available."
+                )
+                self._mark(
+                    record,
+                    "failed",
+                    job_id=job.id,
+                    submission_status=JobStatus.ERROR,
+                    outcome_uncertain=False,
+                    error=message,
+                )
+                return job
         except Exception as exc:
             # Once a JobRecord exists, an adapter exception may have happened
             # after the remote CLI request was sent. Fail closed: preserve an
@@ -665,11 +766,12 @@ class SaveAndRunAllController:
                         claimed_at = str(record.get("claimed_at") or "")
                         for raw_job in jobs:
                             candidate = JobRecord.from_dict(raw_job)
-                            same_target = bool(
-                                (record.get("kernel_id")
-                                 and candidate.kernel_id == record.get("kernel_id"))
-                                or (record.get("notebook_id")
-                                    and candidate.notebook_id == record.get("notebook_id"))
+                            same_target = self._same_target(
+                                record,
+                                {
+                                    "notebook_id": candidate.notebook_id,
+                                    "kernel_id": candidate.kernel_id,
+                                },
                             )
                             is_newer = bool(
                                 claimed_at and candidate.created_at
@@ -813,13 +915,13 @@ class SaveAndRunAllController:
         acknowledgement: str,
         note: str,
     ) -> dict[str, Any]:
-        """Release an orphan reservation only after explicit operator attestation.
+        """Release a reservation after a verified no-submission outcome.
 
-        This method does not query Kaggle and must only be used after the
-        operator has independently inspected the exact kernel's run/version
-        history and verified that the ambiguous submission was not created.
-        If a matching local job is still active/uncertain, the reservation is
-        not released. A confirmation is never returned to `pending` or reusable.
+        Supports the original orphan-recovery flow and one narrow legacy case:
+        a consumed confirmation whose linked UNKNOWN job contains the exact
+        Kaggle SaveKernel HTTP 400 title/slug rejection response.
+
+        This method never queries Kaggle and never makes a new submission.
         """
         if acknowledgement != NOT_SUBMITTED_ACKNOWLEDGEMENT:
             raise ControllerError(
@@ -855,20 +957,126 @@ class SaveAndRunAllController:
                     raise ControllerError(
                         f"Confirmation '{confirmation_id}' not found."
                     )
-                if (
-                    record.get("status") != "submitting"
-                    or record.get("recovery_required") is not True
-                ):
+
+                legacy_recovery = (
+                    record.get("status") == "submitting"
+                    and record.get("recovery_required") is True
+                )
+                consumed_candidate = (
+                    record.get("status") == "consumed"
+                    and record.get("outcome_uncertain") is True
+                    and record.get("submission_phase") == "push_invoked"
+                )
+                if not legacy_recovery and not consumed_candidate:
                     raise ControllerError(
                         "Only a submitting confirmation marked recovery_required "
-                        "can be manually reconciled."
+                        "or a consumed confirmation with a verifiable SaveKernel "
+                        "HTTP 400 rejection can be manually reconciled."
                     )
 
-                # Even a manual no-run attestation must not override a local
-                # active/UNKNOWN job for the same target. That job is a stronger
-                # independent fence and requires normal status reconciliation.
                 jobs_doc = self.storage.load_jobs_strict()
-                for raw_job in jobs_doc.get("jobs", []):
+                jobs = list(jobs_doc.get("jobs", []))
+                rejected_job = None
+                rejected_job_index = None
+
+                if consumed_candidate:
+                    linked_job_id = record.get("job_id")
+                    if not isinstance(linked_job_id, str) or not linked_job_id:
+                        raise ControllerError(
+                            "Consumed confirmation has no linked local job."
+                        )
+
+                    rejected_job_index = next(
+                        (
+                            index for index, raw in enumerate(jobs)
+                            if raw.get("id") == linked_job_id
+                        ),
+                        None,
+                    )
+                    if rejected_job_index is None:
+                        raise ControllerError(
+                            "The linked local job is missing; rejection evidence "
+                            "cannot be verified."
+                        )
+
+                    rejected_job = JobRecord.from_dict(
+                        jobs[rejected_job_index]
+                    )
+                    log_text = rejected_job.last_log_snippet or ""
+                    log_lower = log_text.casefold()
+
+                    exact_rejection_evidence = (
+                        "400 client error: bad request" in log_lower
+                        and (
+                            "api.kaggle.com/v1/kernels.kernelsapiservice/savekernel"
+                            in log_lower
+                        )
+                        and "title does not resolve to the specified id" in log_lower
+                    )
+                    expected_job_state = (
+                        (
+                            rejected_job.status == "UNKNOWN"
+                            and rejected_job.status_uncertain is True
+                            and rejected_job.submission_phase == "outcome_unknown"
+                        )
+                        or (
+                            rejected_job.status == "ERROR"
+                            and rejected_job.status_uncertain is False
+                            and rejected_job.submission_phase == "rejected"
+                        )
+                    )
+                    same_target = self._same_target(
+                        record,
+                        {
+                            "notebook_id": rejected_job.notebook_id,
+                            "kernel_id": rejected_job.kernel_id,
+                        },
+                    )
+                    same_account = (
+                        not record.get("account_id")
+                        or rejected_job.account_id == record.get("account_id")
+                    )
+
+                    if not (
+                        rejected_job.id == linked_job_id
+                        and rejected_job.reservation_id == confirmation_id
+                        and same_target
+                        and same_account
+                        and expected_job_state
+                        and rejected_job.push_invoked_at is not None
+                        and rejected_job.exit_code not in (None, 0)
+                        and rejected_job.remote_version_after is None
+                        and rejected_job.remote_version_source is None
+                        and exact_rejection_evidence
+                    ):
+                        raise ControllerError(
+                            "The linked job does not contain the exact, verifiable "
+                            "Kaggle SaveKernel HTTP 400 title/slug rejection evidence. "
+                            "The uncertain outcome remains fenced."
+                        )
+
+                    # Normalize the old misclassified UNKNOWN job to a definite
+                    # rejection. Preserve the original Kaggle response in the log.
+                    rejected_job.status = "ERROR"
+                    rejected_job.status_uncertain = False
+                    rejected_job.submission_phase = "rejected"
+                    rejected_job.completed_at = utc_now_iso()
+                    rejected_job.error_message = (
+                        "Kaggle explicitly rejected SaveKernel with HTTP 400: "
+                        "the notebook title does not resolve to the specified "
+                        "kernel id. Correct the title/slug before a new preflight."
+                    )
+                    jobs[rejected_job_index] = rejected_job.to_dict()
+
+                # A different active/uncertain job for this target remains a
+                # separate fence, even when the linked job has rejection proof.
+                for raw_job in jobs:
+                    if (
+                        rejected_job is not None
+                        and raw_job.get("id") == rejected_job.id
+                    ):
+                        continue
+
                     job = JobRecord.from_dict(raw_job)
                     identity = {
                         "notebook_id": job.notebook_id,
@@ -884,18 +1092,36 @@ class SaveAndRunAllController:
                         )
 
                 resolved_at = utc_now_iso()
+
+                if rejected_job is not None:
+                    jobs_doc["jobs"] = jobs
+                    self.storage.save_jobs(jobs_doc)
+
+                method = (
+                    "kaggle_save_kernel_http_400_evidence"
+                    if rejected_job is not None
+                    else "operator_attestation"
+                )
+                manual_reconciliation = {
+                    "resolution": "not_submitted",
+                    "method": method,
+                    "acknowledgement": NOT_SUBMITTED_ACKNOWLEDGEMENT,
+                    "note": clean_note,
+                    "resolved_at": resolved_at,
+                }
+                if rejected_job is not None:
+                    manual_reconciliation["job_id"] = rejected_job.id
+                    manual_reconciliation["evidence"] = (
+                        "HTTP 400 from Kaggle KernelsApiService/SaveKernel; "
+                        "title does not resolve to the specified id."
+                    )
+
                 record.update({
                     "status": "reconciled_not_submitted",
                     "recovery_required": False,
                     "outcome_uncertain": False,
                     "submission_phase": "manually_reconciled_not_submitted",
-                    "manual_reconciliation": {
-                        "resolution": "not_submitted",
-                        "method": "operator_attestation",
-                        "acknowledgement": NOT_SUBMITTED_ACKNOWLEDGEMENT,
-                        "note": clean_note,
-                        "resolved_at": resolved_at,
-                    },
+                    "manual_reconciliation": manual_reconciliation,
                     "updated_at": resolved_at,
                 })
                 self.storage.save_pending_runs(pending_doc)
@@ -914,9 +1140,9 @@ class SaveAndRunAllController:
 
         This is an attestation workflow, not an automatic Kaggle lookup. The
         exact remote version and its observed state must be inspected by the
-        operator on the matching ``kernel_id`` page. Status/log/output commands
-        that only address the latest kernel version remain disabled for these
-        jobs because they cannot prove they are reading this pinned version.
+        operator on the matching ``kernel_id`` page. After attachment, Kaggle
+        CLI status/log/output commands can use the exact numeric version
+        selector; stop/delete remains disabled because deletion is kernel-wide.
         """
         if acknowledgement != SUBMITTED_ACKNOWLEDGEMENT:
             raise ControllerError(
@@ -1057,10 +1283,15 @@ class SaveAndRunAllController:
                         other.account_id == job.account_id
                         and other.kernel_id.casefold() == job.kernel_id.casefold()
                     )
-                    if same_target and self._job_is_active(other):
+                    if (
+                        same_target
+                        and self._job_is_active(other)
+                        and not self._has_distinct_pinned_version(other, remote_version_id)
+                    ):
                         raise ControllerError(
                             f"Another local job '{other.id}' is {other.status} for the same "
-                            "account/kernel. Resolve that job before attaching a remote version."
+                            "account/kernel without a distinct verified version identity. "
+                            "Resolve that job before attaching this remote version."
                         )
                     if same_target and other.remote_version_after == remote_version_id:
                         raise ControllerError(
@@ -1122,6 +1353,205 @@ class SaveAndRunAllController:
                 self.storage.save_jobs(jobs_doc)
                 return job
 
+    def reconcile_acknowledged_status(
+        self,
+        confirmation_id: str,
+        *,
+        acknowledgement: str,
+        remote_version_id: str,
+        observed_status: str,
+        note: str,
+    ) -> JobRecord:
+        """Record an operator-observed status for an already push-acknowledged version.
+
+        This is intentionally distinct from ``reconcile_submitted``: the
+        submission and exact version are already known from Kaggle's push
+        acknowledgement. Only the later status poll is uncertain. The
+        acknowledged version is immutable and its ``push_ack`` provenance is
+        preserved.
+        """
+        if acknowledgement != SUBMITTED_ACKNOWLEDGEMENT:
+            raise ControllerError(
+                "Status verification requires the exact Kaggle version acknowledgement."
+            )
+        if not isinstance(remote_version_id, str) or not re.fullmatch(
+            r"[1-9][0-9]{0,31}", remote_version_id
+        ):
+            raise ControllerError("remote_version_id must be the numeric Kaggle version ID.")
+        if (
+            not isinstance(observed_status, str)
+            or observed_status not in _RECONCILED_REMOTE_STATUSES
+        ):
+            raise ControllerError(
+                "observed_status must be SUBMITTED, QUEUED, RUNNING, COMPLETE, ERROR, or CANCELLED."
+            )
+        if not isinstance(note, str):
+            raise ControllerError("A reconciliation note must be text.")
+        clean_note = note.strip()
+        if len(clean_note) < 8 or len(clean_note) > 500:
+            raise ControllerError(
+                "A reconciliation note of 8 to 500 characters is required."
+            )
+
+        with self.storage.reservation_lock(
+            confirmation_id, blocking=False
+        ) as acquired:
+            if not acquired:
+                raise ControllerError(
+                    "This confirmation still has a live worker. Reconciliation is blocked."
+                )
+
+            with self.storage.transaction():
+                pending_doc = self.storage.load_pending_runs()
+                confirmations = pending_doc.get("confirmations", [])
+                record = next(
+                    (
+                        item for item in confirmations
+                        if item.get("confirmation_id") == confirmation_id
+                    ),
+                    None,
+                )
+                if record is None:
+                    raise ControllerError(
+                        f"Confirmation '{confirmation_id}' not found."
+                    )
+                if not (
+                    record.get("status") == "consumed"
+                    and record.get("outcome_uncertain") is False
+                ):
+                    raise ControllerError(
+                        "Status verification is only available for a consumed confirmation "
+                        "whose push outcome was already acknowledged."
+                    )
+
+                job_id = record.get("job_id")
+                if not isinstance(job_id, str) or not job_id:
+                    raise ControllerError(
+                        "No local job ID is attached to this confirmation."
+                    )
+
+                jobs_doc = self.storage.load_jobs_strict()
+                jobs = jobs_doc.get("jobs", [])
+                job_index = next(
+                    (index for index, item in enumerate(jobs) if item.get("id") == job_id),
+                    None,
+                )
+                if job_index is None:
+                    raise ControllerError("The linked local job record is missing.")
+
+                job = JobRecord.from_dict(jobs[job_index])
+                if (
+                    job.reservation_id != confirmation_id
+                    or job.kernel_id != record.get("kernel_id")
+                    or job.account_id != record.get("account_id")
+                    or job.notebook_id != record.get("notebook_id")
+                ):
+                    raise ControllerError(
+                        "The local job target or reservation does not match this confirmation."
+                    )
+                unresolved_unknown = (
+                    job.status == JobStatus.UNKNOWN
+                    and job.status_uncertain is True
+                )
+                stale_same_version_observation = (
+                    job.status_uncertain is True
+                    and job.status in _RECONCILED_REMOTE_STATUSES
+                    and job.status_observed_source in {
+                        "operator", "mcp", "kaggle_cli_guarded", "kaggle_cli_pinned"
+                    }
+                    and str(job.status_observed_version or "") == remote_version_id
+                )
+                if not (
+                    (unresolved_unknown or stale_same_version_observation)
+                    and job.submission_phase == "acknowledged"
+                    and job.remote_version_source == "push_ack"
+                    and str(job.remote_version_after or "") == remote_version_id
+                ):
+                    raise ControllerError(
+                        "The linked job is not an unresolved or stale status for the same "
+                        "push-acknowledged Kaggle version."
+                    )
+
+                for index, raw in enumerate(jobs):
+                    if index == job_index:
+                        continue
+                    other = JobRecord.from_dict(raw)
+                    same_target = (
+                        other.account_id == job.account_id
+                        and other.kernel_id.casefold() == job.kernel_id.casefold()
+                    )
+                    if (
+                        same_target
+                        and self._job_is_active(other)
+                        and not self._has_distinct_pinned_version(other, remote_version_id)
+                    ):
+                        raise ControllerError(
+                            f"Another local job '{other.id}' is {other.status} for the same "
+                            "account/kernel without a distinct verified version identity. "
+                            "Resolve that job before verifying this version's status."
+                        )
+                    if same_target and other.remote_version_after == remote_version_id:
+                        raise ControllerError(
+                            f"Remote version {remote_version_id} is already attached to job '{other.id}'."
+                        )
+
+                now = utc_now_iso()
+                attestation = {
+                    "resolution": "acknowledged_status",
+                    "method": "operator_status_observation",
+                    "acknowledgement": SUBMITTED_ACKNOWLEDGEMENT,
+                    "kernel_id": job.kernel_id,
+                    "remote_version_id": remote_version_id,
+                    "observed_status": observed_status,
+                    "note": clean_note,
+                    "resolved_at": now,
+                }
+                history = record.get("status_reconciliation_history")
+                if not isinstance(history, list):
+                    history = []
+                history = [*history, attestation]
+
+                job.status = observed_status
+                job.status_uncertain = False
+                job.last_checked_at = now
+                job.status_observed_at = now
+                job.status_observed_source = "operator"
+                job.status_observed_version = remote_version_id
+                job.status_poll_error = None
+                job.status_poll_failures = 0
+                job.status_poll_next_at = None
+                if observed_status == JobStatus.ERROR:
+                    job.error_message = (
+                        f"Operator verified Kaggle version {remote_version_id} as ERROR. "
+                        f"{clean_note}"
+                    )
+                else:
+                    job.error_message = None
+                if observed_status == JobStatus.QUEUED and not job.queued_at:
+                    job.queued_at = now
+                if observed_status == JobStatus.RUNNING and not job.started_at:
+                    job.started_at = now
+                if observed_status in _TERMINAL and not job.completed_at:
+                    job.completed_at = now
+
+                record.update({
+                    "last_observed_status": observed_status,
+                    "status_reconciliation": attestation,
+                    "status_reconciliation_history": history,
+                    "updated_at": now,
+                })
+
+                # Keep the consumed confirmation and push-ack version provenance
+                # unchanged. Job status controls active-session accounting: a
+                # terminal observation releases this job's active accelerator
+                # slot, while SUBMITTED/QUEUED/RUNNING continues to reserve one.
+                # The single-use confirmation itself is never reset or reused.
+                self.storage.save_pending_runs(pending_doc)
+                jobs[job_index] = job.to_dict()
+                jobs_doc["jobs"] = jobs
+                self.storage.save_jobs(jobs_doc)
+                return job
+
     def recovery_required(self) -> list[dict[str, Any]]:
         """Return redacted-by-caller recovery records without confirmation tokens."""
         records = []
@@ -1163,12 +1593,25 @@ class SaveAndRunAllController:
 
     @staticmethod
     def _same_target(left: dict[str, Any], right: dict[str, Any]) -> bool:
+        left_kernel = str(left.get("kernel_id") or "").strip()
+        right_kernel = str(right.get("kernel_id") or "").strip()
+        if left_kernel and right_kernel:
+            return left_kernel == right_kernel
+        # Older records without a kernel id retain a fail-closed notebook fence.
         notebook_id = left.get("notebook_id")
-        kernel_id = left.get("kernel_id")
-        return bool(
-            (notebook_id and notebook_id == right.get("notebook_id"))
-            or (kernel_id and kernel_id == right.get("kernel_id"))
+        return bool(notebook_id and notebook_id == right.get("notebook_id"))
+
+    @staticmethod
+    def _has_distinct_pinned_version(job: JobRecord, version_id: str) -> bool:
+        """Whether another active record is independently tied to a different Kaggle version."""
+        other_version = str(job.remote_version_after or "").strip()
+        is_pinned = has_acknowledged_kernel_version(job) or (
+            job.remote_version_source == "operator_attestation"
+            and other_version.isascii()
+            and other_version.isdigit()
+            and int(other_version or "0") > 0
         )
+        return bool(is_pinned and other_version != str(version_id))
 
     @staticmethod
     def _job_is_active(job: JobRecord) -> bool:
@@ -1185,17 +1628,31 @@ class SaveAndRunAllController:
         # Read jobs directly while holding the storage transaction. Calling
         # runner.list_jobs() here would invert the runner/storage lock order.
         jobs_doc = self.storage.load_jobs_strict()
-        for raw_job in jobs_doc.get("jobs", []):
-            job = JobRecord.from_dict(raw_job)
+        job_records = [
+            JobRecord.from_dict(raw_job) for raw_job in jobs_doc.get("jobs", [])
+        ]
+        for job in job_records:
+            if self.runner._superseded(job, jobs=job_records):
+                continue
             job_identity = {
                 "notebook_id": job.notebook_id,
                 "kernel_id": job.kernel_id,
             }
-            if self._job_is_active(job) and self._same_target(record, job_identity):
+            same_target = self._same_target(record, job_identity)
+            parallel_version = bool(
+                record.get("allow_parallel_versions")
+                and record.get("notebook_id")
+                and job.notebook_id == record.get("notebook_id")
+                and str(job.kernel_id or "").casefold()
+                    == str(record.get("kernel_id") or "").casefold()
+                and has_acknowledged_kernel_version(job)
+            )
+            if self._job_is_active(job) and same_target and not parallel_version:
                 return (
                     f"Job '{job.id}' is {job.status}"
                     f"{' (uncertain)' if job.status_uncertain else ''} for this "
-                    "notebook/kernel. Inspect Kaggle before starting another run."
+                    "notebook/kernel without a safe version acknowledgement. "
+                    "Inspect Kaggle before starting another run."
                 )
 
         for other in confirmations:
@@ -1244,7 +1701,7 @@ class SaveAndRunAllController:
     @staticmethod
     def _expired(record: dict[str, Any]) -> bool:
         try:
-            return datetime.fromisoformat(record["expires_at"]) < datetime.now(timezone.utc)
+            return datetime.fromisoformat(record["expires_at"]) < datetime.now(UTC)
         except (KeyError, ValueError):
             return True
 

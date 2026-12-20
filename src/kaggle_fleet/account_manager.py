@@ -6,15 +6,21 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any
 
 from . import config
+from .auth_probe import classify_auth_probe
 from .models import Account, utc_now_iso
 from .storage import StorageEngine
 
@@ -31,6 +37,9 @@ def _locked(method):
 class AccountManager:
     """Manages multi-account credentials, isolated execution environments, and symlinking."""
 
+    QUOTA_CACHE_TTL_SECONDS = 300
+    QUOTA_CACHE_SCHEMA_VERSION = 1
+
     def __init__(
         self,
         storage: StorageEngine | None = None,
@@ -40,8 +49,193 @@ class AccountManager:
         self.base_dir = self.storage.base_dir
         self.envs_dir = self.base_dir / "envs"
         self.active_symlink = self.base_dir / "active"
+        self.quota_cache_file = self.base_dir / "quota_cache.json"
         self._link_logins: dict[str, dict] = {}     # session id -> pending link sign-in
         self._ensure_setup()
+
+    @staticmethod
+    def _parse_quota_hours(value: Any) -> float:
+        """Parse Kaggle quota values such as '24.17h' into hours."""
+        if isinstance(value, bool):
+            raise ValueError("Invalid quota hour value.")
+        if isinstance(value, (int, float)):
+            hours = float(value)
+        elif isinstance(value, str):
+            match = re.fullmatch(
+                r"\s*(\d+(?:\.\d+)?)\s*h\s*", value, re.IGNORECASE
+            )
+            if not match:
+                raise ValueError("Invalid Kaggle quota hour format.")
+            hours = float(match.group(1))
+        else:
+            raise ValueError("Invalid Kaggle quota hour type.")
+
+        if not math.isfinite(hours) or hours < 0:
+            raise ValueError("Kaggle quota hours must be finite and non-negative.")
+        return round(hours, 2)
+
+    @classmethod
+    def _parse_quota_output(cls, raw: str) -> dict[str, dict[str, Any]]:
+        """Validate and normalize `kaggle quota --format json` output."""
+        payload = json.loads(raw)
+        if not isinstance(payload, list):
+            raise ValueError("Kaggle quota response must be a JSON list.")
+
+        resources: dict[str, dict[str, Any]] = {}
+        for item in payload:
+            if not isinstance(item, dict):
+                raise ValueError("Invalid Kaggle quota resource.")
+
+            name = str(item.get("resource", "")).strip().upper()
+            if name not in ("GPU", "TPU"):
+                continue
+            if name in resources:
+                raise ValueError(f"Duplicate Kaggle quota resource: {name}")
+
+            refresh_at = item.get("refreshAt") or item.get("refresh_at")
+            if not isinstance(refresh_at, str) or not refresh_at.strip():
+                raise ValueError(f"Missing refresh time for {name} quota.")
+
+            # Validate the timestamp but preserve the source representation.
+            datetime.fromisoformat(refresh_at.strip().replace("Z", "+00:00"))
+
+            resources[name] = {
+                "used_hours": cls._parse_quota_hours(item.get("used")),
+                "remaining_hours": cls._parse_quota_hours(item.get("remaining")),
+                "total_hours": cls._parse_quota_hours(item.get("total")),
+                "refresh_at": refresh_at.strip(),
+            }
+
+        if "GPU" not in resources:
+            raise ValueError("Kaggle quota response does not contain GPU quota.")
+
+        return resources
+
+    def _quota_cache_document(self) -> dict[str, Any]:
+        """Load the private, schema-versioned quota cache safely."""
+        document = self.storage._safe_read(
+            self.quota_cache_file,
+            lambda: {
+                "schema_version": self.QUOTA_CACHE_SCHEMA_VERSION,
+                "accounts": {},
+            },
+            strict=True,
+        )
+        if (
+            document.get("schema_version") != self.QUOTA_CACHE_SCHEMA_VERSION
+            or not isinstance(document.get("accounts"), dict)
+        ):
+            raise RuntimeError("Kaggle quota cache has an invalid structure.")
+        return document
+
+    def _read_quota_snapshot(self, account_id: str) -> dict[str, Any] | None:
+        with self.storage.transaction():
+            document = self._quota_cache_document()
+            snapshot = document["accounts"].get(account_id)
+
+        if not isinstance(snapshot, dict):
+            return None
+        if not isinstance(snapshot.get("resources"), dict):
+            return None
+        if not isinstance(snapshot.get("fetched_at"), str):
+            return None
+        return snapshot
+
+    def _save_quota_snapshot(
+        self, account_id: str, snapshot: dict[str, Any]
+    ) -> None:
+        with self.storage.transaction():
+            document = self._quota_cache_document()
+            document["accounts"][account_id] = snapshot
+            self.storage._atomic_write(
+                self.quota_cache_file, document, mode=0o600
+            )
+
+    @staticmethod
+    def _quota_response(
+        snapshot: dict[str, Any] | None,
+        status: str,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "source": "kaggle",
+            "status": status,
+            "fetched_at": snapshot.get("fetched_at") if snapshot else None,
+            "resources": snapshot.get("resources", {}) if snapshot else {},
+            "error": error,
+        }
+
+    def get_actual_quota(
+        self,
+        account_id: str,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Get account-level GPU/TPU quota from Kaggle.
+
+        Successful snapshots are cached per account for five minutes. If a
+        refresh fails, the last successful snapshot is returned as stale.
+        Fleet job estimates are deliberately not substituted for Kaggle data.
+        """
+        account = self.get_account(account_id)
+        if not account:
+            raise ValueError(f"Account '{account_id}' not found.")
+
+        now = datetime.now(UTC)
+        cached = None
+
+        try:
+            cached = self._read_quota_snapshot(account.id)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            # An unsafe or damaged cache must never be trusted.
+            cached = None
+
+        if cached is not None and not force_refresh:
+            try:
+                fetched_at = datetime.fromisoformat(
+                    cached["fetched_at"].replace("Z", "+00:00")
+                )
+                if fetched_at.tzinfo is None:
+                    fetched_at = fetched_at.replace(tzinfo=UTC)
+                age = (now - fetched_at).total_seconds()
+                if 0 <= age < self.QUOTA_CACHE_TTL_SECONDS:
+                    return self._quota_response(cached, "fresh")
+            except (TypeError, ValueError):
+                cached = None
+
+        try:
+            proc = self.run_kaggle(
+                account, ["quota", "--format", "json"], timeout=60
+            )
+            if proc.returncode != 0:
+                raise RuntimeError("Kaggle quota command returned an error.")
+
+            resources = self._parse_quota_output(proc.stdout or "")
+            snapshot = {
+                "fetched_at": now.isoformat(),
+                "resources": resources,
+            }
+
+            # A cache write failure does not invalidate a successful live result.
+            try:
+                self._save_quota_snapshot(account.id, snapshot)
+            except (OSError, RuntimeError, TypeError, ValueError):
+                pass
+
+            return self._quota_response(snapshot, "fresh")
+
+        except Exception:
+            if cached is not None:
+                return self._quota_response(
+                    cached,
+                    "stale",
+                    "Kaggle refresh failed; showing the last successful snapshot.",
+                )
+            return self._quota_response(
+                None,
+                "unavailable",
+                "Kaggle quota is currently unavailable for this account.",
+            )
 
     def _ensure_setup(self) -> None:
         """Initialize directory layout."""
@@ -445,20 +639,104 @@ class AccountManager:
     # Alias for API compatibility across test runners and CLI callers
     get_process_env = get_env_for_account
 
+    @staticmethod
+    def _username_from_config_output(output: str) -> str | None:
+        for line in output.splitlines():
+            line = line.strip()
+            if line.startswith("- username:"):
+                name = line.split(":", 1)[1].strip()
+                return name if name and name.casefold() != "none" else None
+        return None
+
+    def _restore_status_after_successful_cli(
+        self, account: Account, args: list[str], proc: subprocess.CompletedProcess,
+    ) -> None:
+        """Restore a non-valid status only after a successful command and identity check.
+
+        A successful API call proves that Kaggle accepted some credentials, not
+        necessarily credentials for this account.  Verify the configured
+        username before clearing an earlier invalid/untested status.
+        """
+        current = self.get_account(account.id)
+        if not current or current.status == "valid":
+            return
+
+        identity_proc = proc if args[:2] == ["config", "view"] else None
+        if identity_proc is None:
+            try:
+                env = self.get_env_for_account(current.id)
+                try:
+                    identity_proc = subprocess.run(
+                        [config.kaggle_bin(), "config", "view"],
+                        env=env, capture_output=True, text=True, timeout=30,
+                    )
+                finally:
+                    self.pull_refreshed_credentials(current)
+            except Exception:
+                return
+
+        if identity_proc.returncode != 0:
+            return
+        output = (identity_proc.stdout or "") + "\n" + (identity_proc.stderr or "")
+        actual = self._username_from_config_output(output)
+        if not actual:
+            return
+        if actual.casefold() != current.username.casefold():
+            self.update_account(current.id, status="invalid")
+            return
+        self.update_account(current.id, status="valid")
+
     def run_kaggle(
         self,
         account: Account,
         args: list[str],
         timeout: int = 60,
     ) -> subprocess.CompletedProcess:
-        """Run a `kaggle ...` command as `account`, then persist refreshed tokens."""
+        """Run a `kaggle ...` command, persist refreshed tokens and sync verified status."""
         env = self.get_env_for_account(account.id)
         try:
-            return subprocess.run(
+            proc = subprocess.run(
                 [config.kaggle_bin(), *args], env=env, capture_output=True, text=True, timeout=timeout,
             )
         finally:
             self.pull_refreshed_credentials(account)
+        if proc.returncode == 0:
+            self._restore_status_after_successful_cli(account, args, proc)
+        return proc
+
+    @contextmanager
+    def stream_kaggle(
+        self, account: Account, args: list[str]
+    ) -> Iterator[subprocess.Popen]:
+        """Stream a Kaggle CLI command and always clean up its local process."""
+        env = self.get_env_for_account(account.id)
+        proc = subprocess.Popen(
+            [config.kaggle_bin(), *args],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        try:
+            yield proc
+        finally:
+            try:
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+            finally:
+                try:
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                finally:
+                    self.pull_refreshed_credentials(account)
 
     def whoami(self, id_or_username: str | None = None) -> tuple[str | None, str]:
         """Return (authenticated username, raw output) via `kaggle config view`."""
@@ -467,12 +745,7 @@ class AccountManager:
             return None, "No account specified or currently active."
         proc = self.run_kaggle(account, ["config", "view"], timeout=30)
         out = (proc.stdout or "") + (proc.stderr or "")
-        for line in out.splitlines():
-            line = line.strip()
-            if line.startswith("- username:"):
-                name = line.split(":", 1)[1].strip()
-                return (name if name and name != "None" else None), out
-        return None, out
+        return self._username_from_config_output(out), out
 
     def test_account(self, id_or_username: str | None = None) -> tuple[bool, str]:
         """Test Kaggle authentication by running `kaggle kernels list --mine`."""
@@ -506,12 +779,20 @@ class AccountManager:
                 self._touch_last_used(account.id)
                 return True, f"Authentication successful for user '{account.username}'"
             else:
-                err_msg = (proc.stderr or proc.stdout).strip()
-                self.update_account(account.id, status="invalid")
-                return False, f"Authentication failed: {err_msg}"
+                err_msg = (proc.stderr or proc.stdout or "Kaggle CLI returned a non-zero exit code.").strip()
+                state = classify_auth_probe(proc.returncode, err_msg)
+                if state == "invalid":
+                    self.update_account(account.id, status="invalid")
+                    return False, f"Authentication rejected by Kaggle: {err_msg}"
+                return False, (
+                    "Authentication could not be verified; account status was left unchanged. "
+                    f"Kaggle CLI output: {err_msg}"
+                )
         except Exception as e:
-            self.update_account(account.id, status="invalid")
-            return False, f"Validation check failed: {str(e)}"
+            return False, (
+                "Validation could not be completed; account status was left unchanged. "
+                f"{type(e).__name__}: {e}"
+            )
 
     @_locked
     def _touch_last_used(self, account_id: str) -> None:

@@ -15,7 +15,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -76,7 +76,7 @@ class Phase1Base(unittest.TestCase):
 
     def add_job(self, account, status=JobStatus.RUNNING, hours=0.0, accelerator="NvidiaTeslaT4",
                 runtime=None, output_dir=None, slug="job"):
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         job = JobRecord(
             id=f"job_{account.username}_{slug}_{len(self.runner.list_jobs(limit=1000))}",
             account_id=account.id, username=account.username, kernel_slug=slug,
@@ -92,9 +92,85 @@ class Phase1Base(unittest.TestCase):
 
 
 class TestAutoRouting(Phase1Base):
+    def setUp(self):
+        super().setUp()
+        self._quota_patch = patch.object(
+            self.mgr,
+            "get_actual_quota",
+            return_value={"status": "unavailable", "resources": {}},
+        )
+        self._quota_patch.start()
+        self.addCleanup(self._quota_patch.stop)
+
+    @staticmethod
+    def _fresh_gpu_quota(remaining: float) -> dict:
+        return {
+            "status": "fresh",
+            "resources": {
+                "GPU": {
+                    "remaining_hours": remaining,
+                    "used_hours": 30.0 - remaining,
+                    "total_hours": 30.0,
+                }
+            },
+        }
+
     def test_picks_valid_account_with_most_quota_left(self):
         self.add_job(self.alice, status=JobStatus.COMPLETE, hours=5)
         self.assertEqual(self.runner.select_best_account().id, self.bob.id)
+
+    def test_auto_routing_prefers_fresh_kaggle_quota_over_fleet_estimate(self):
+        # Fleet estimates favor Bob (25 h vs Alice's 10 h), but fresh Kaggle
+        # snapshots establish that Alice actually has more quota remaining.
+        self.add_job(self.alice, status=JobStatus.COMPLETE, hours=20)
+        self.add_job(self.bob, status=JobStatus.COMPLETE, hours=5)
+        snapshots = {
+            self.alice.id: self._fresh_gpu_quota(20.0),
+            self.bob.id: self._fresh_gpu_quota(1.0),
+        }
+        with patch.object(
+            self.mgr, "get_actual_quota", side_effect=lambda account_id: snapshots[account_id]
+        ) as get_quota:
+            selected = self.runner.select_best_account(RunOptions(notebook="train.ipynb"))
+        self.assertEqual(selected.id, self.alice.id)
+        self.assertEqual(get_quota.call_count, 2)
+
+    def test_auto_routing_skips_account_with_fresh_zero_remaining_quota(self):
+        snapshots = {
+            self.alice.id: self._fresh_gpu_quota(0.0),
+            self.bob.id: self._fresh_gpu_quota(8.0),
+        }
+        with patch.object(
+            self.mgr, "get_actual_quota", side_effect=lambda account_id: snapshots[account_id]
+        ):
+            selected = self.runner.select_best_account(RunOptions(notebook="train.ipynb"))
+        self.assertEqual(selected.id, self.bob.id)
+
+    def test_auto_routing_raises_quota_error_when_all_capacity_eligible_accounts_exhausted(self):
+        exhausted = {self.alice.id: self._fresh_gpu_quota(0.0),
+                     self.bob.id: self._fresh_gpu_quota(0.0)}
+        with patch.object(
+            self.mgr, "get_actual_quota", side_effect=lambda account_id: exhausted[account_id]
+        ):
+            with self.assertRaisesRegex(ValueError, "no remaining GPU quota"):
+                self.runner.select_best_account(RunOptions(notebook="train.ipynb"))
+
+    def test_stale_quota_does_not_exclude_account_from_auto_routing(self):
+        self.add_job(self.alice, status=JobStatus.COMPLETE, hours=20)
+        snapshots = {
+            self.alice.id: {
+                "status": "stale",
+                "resources": {"GPU": {"remaining_hours": 0.0}},
+            },
+            self.bob.id: {"status": "unavailable", "resources": {}},
+        }
+        with patch.object(
+            self.mgr, "get_actual_quota", side_effect=lambda account_id: snapshots[account_id]
+        ):
+            selected = self.runner.select_best_account(RunOptions(notebook="train.ipynb"))
+        # Stale quota must not hard-exclude Alice; with estimates used only as
+        # a fallback, Bob has the better estimated remaining allowance.
+        self.assertEqual(selected.id, self.bob.id)
 
     def test_skips_invalid_and_busy_accounts(self):
         self.mgr.update_account(self.bob.id, status="invalid")
@@ -119,9 +195,41 @@ class TestAutoRouting(Phase1Base):
         self.add_job(self.alice, status=JobStatus.COMPLETE, hours=10)              # 50 h left vs 30
         self.assertEqual(self.runner.select_best_account().id, self.alice.id)
 
+    def test_auto_routing_prefers_account_without_unknown_external_hardware(self):
+        uncertain = JobRecord(
+            id="external-unknown-bob",
+            account_id=self.bob.id,
+            username=self.bob.username,
+            kernel_slug="unknown-demo",
+            kernel_id=f"{self.bob.username}/unknown-demo",
+            title="Unknown external run",
+            notebook_path=f"{self.bob.username}/unknown-demo",
+            staging_path="",
+            accelerator="Unknown",
+            enable_gpu=False,
+            status=JobStatus.RUNNING,
+            run_origin="external",
+            external_run_key="2026-12-19T10:00:00+00:00",
+        )
+        self.runner.save_job(uncertain)
+
+        self.assertEqual(
+            self.runner.select_best_account(RunOptions(notebook="train.ipynb")).id,
+            self.alice.id,
+        )
+
     def test_unknown_account_is_an_error_not_a_fallback(self):
         with self.assertRaises(ValueError):
             self.runner.submit_job(RunOptions(notebook="train.ipynb", account_id="mallory"))
+
+    def test_auto_submit_with_empty_notebook_does_not_query_kaggle_quota(self):
+        with patch.object(self.mgr, "get_actual_quota") as get_quota:
+            with self.assertRaises(PreflightError) as ctx:
+                self.runner.submit_job(
+                    RunOptions(notebook="empty.ipynb", account_id="auto")
+                )
+        self.assertIn("no_code", {item["code"] for item in ctx.exception.checks})
+        get_quota.assert_not_called()
 
     @patch("subprocess.run", return_value=PUSH_OK)
     def test_submit_with_auto_records_choice(self, _run):
@@ -156,16 +264,75 @@ class TestPreflight(Phase1Base):
         cpu = RunOptions(notebook="train.ipynb", accelerator="None", enable_gpu=False)
         self.assertEqual(self.runner.preflight_check(cpu, self.alice), [])
 
-    def test_quota_low_and_exhausted(self):
-        self.add_job(self.alice, status=JobStatus.COMPLETE, hours=11.5, runtime=11.5 * 3600)
-        self.add_job(self.alice, status=JobStatus.COMPLETE, hours=11.5, runtime=11.5 * 3600, slug="b")
-        self.add_job(self.alice, status=JobStatus.COMPLETE, hours=5.5, runtime=5.5 * 3600, slug="c")
+    def test_unknown_external_hardware_warns_but_does_not_false_block_gpu(self):
+        for index in range(2):
+            self.runner.save_job(JobRecord(
+                id=f"external-unknown-{index}",
+                account_id=self.alice.id,
+                username=self.alice.username,
+                kernel_slug=f"unknown-demo-{index}",
+                kernel_id=f"{self.alice.username}/unknown-demo-{index}",
+                title="Unknown external run",
+                notebook_path=f"{self.alice.username}/unknown-demo-{index}",
+                staging_path="",
+                accelerator="Unknown",
+                enable_gpu=False,
+                status=JobStatus.RUNNING,
+                run_origin="external",
+                external_run_key=f"2026-12-19T10:0{index}:00+00:00",
+            ))
+
+        checks = self.runner.preflight_check(RunOptions(notebook="train.ipynb"), self.alice)
+        codes = self.codes(checks)
+        self.assertNotIn("account_busy", codes)
+        self.assertEqual(codes.get("accelerator_hardware_unknown"), "warning")
+        usage = self.runner.gpu_usage_by_account()[self.alice.id]
+        self.assertEqual(usage["active_accelerator_jobs"], 0)
+        self.assertEqual(usage["active_unknown_hardware_jobs"], 2)
+
+    def test_quota_low_and_estimate_over_quota_are_warnings(self):
         opts = RunOptions(notebook="train.ipynb")
-        self.assertEqual(self.codes(self.runner.preflight_check(opts, self.alice)),
-                         {"quota_low": "warning"})
-        self.add_job(self.alice, status=JobStatus.COMPLETE, hours=2, runtime=2 * 3600, slug="d")
-        self.assertEqual(self.codes(self.runner.preflight_check(opts, self.alice)),
-                         {"quota_exhausted": "error"})
+        unavailable_snapshot = {
+            "source": "kaggle",
+            "status": "unavailable",
+            "resources": {},
+        }
+        usage_28_5h = {
+            self.alice.id: {
+                "gpu_hours": 28.5,
+                "tpu_hours": 0.0,
+                "active_jobs": 0,
+                "active_accelerator_jobs": 0,
+            }
+        }
+        usage_30_5h = {
+            self.alice.id: {
+                "gpu_hours": 30.5,
+                "tpu_hours": 0.0,
+                "active_jobs": 0,
+                "active_accelerator_jobs": 0,
+            }
+        }
+
+        # Freeze quota inputs: this test verifies preflight policy, not the
+        # wall-clock weekly reset boundary or runtime-window accounting.
+        with patch.object(
+            self.mgr, "get_actual_quota", return_value=unavailable_snapshot
+        ), patch.object(
+            self.runner,
+            "gpu_usage_by_account",
+            side_effect=[usage_28_5h, usage_30_5h],
+        ):
+            low = self.runner.preflight_check(opts, self.alice)
+            self.assertEqual(self.codes(low), {"quota_low": "warning"})
+
+            over_estimate = self.runner.preflight_check(opts, self.alice)
+            self.assertEqual(
+                self.codes(over_estimate), {"quota_unverified": "warning"}
+            )
+            self.assertNotIn(
+                "quota_exhausted", {item["code"] for item in over_estimate}
+            )
 
     def test_invalid_account_is_blocked(self):
         acc = self.mgr.update_account(self.alice.id, status="invalid")
@@ -403,6 +570,45 @@ class TestNotifications(Phase1Base):
         self.assertEqual(n.send(NotificationEvent("DOWNLOADED", "x")), [])
         urlopen.assert_not_called()
 
+    def test_kaggle_version_context_is_rendered_for_telegram_and_discord_webhook(self):
+        notifier = Notifier(self.tmp / "hub" / "version-notifications.json")
+        notifier.configure_telegram("999:BOTTOKENSECRET", "42")
+        notifier.configure_webhook("https://discord.com/api/webhooks/1/WEBHOOKSECRET")
+        event = NotificationEvent(
+            event_type="RUNNING",
+            message="Kernel is running.",
+            job_id="job_44",
+            kernel_slug="cifar100-seed44",
+            username="alice",
+            kaggle_version="7",
+            version_label="CIFAR100_seed44_baseline",
+            version_source="push_ack",
+        )
+
+        with patch.object(
+            Notifier, "_post_telegram_json", return_value=(200, b'{"ok": true}')
+        ) as telegram_send, patch.object(
+            Notifier, "_post_json", return_value=(204, b"")
+        ) as webhook_send:
+            results = notifier.send(event)
+
+        self.assertEqual(
+            results,
+            [
+                {"channel": "telegram", "ok": True},
+                {"channel": "webhook", "ok": True},
+            ],
+        )
+        telegram_payload = telegram_send.call_args.args[1]
+        webhook_payload = webhook_send.call_args.args[1]
+        expected_version = "Kaggle version: 7"
+        expected_label = "KaggleFleet version label: CIFAR100_seed44_baseline"
+        for payload_text in (telegram_payload["text"], webhook_payload["content"], webhook_payload["text"]):
+            self.assertIn(expected_version, payload_text)
+            self.assertIn(expected_label, payload_text)
+        self.assertEqual(webhook_payload["kaggle_version"], "7")
+        self.assertEqual(webhook_payload["version_label"], "CIFAR100_seed44_baseline")
+
     @patch("urllib.request.urlopen")
     def test_webhook_failure_does_not_leak_url(self, urlopen):
         import urllib.error
@@ -415,15 +621,110 @@ class TestNotifications(Phase1Base):
         self.assertNotIn("SECRETPART", json.dumps(result))
         self.assertNotIn("SECRETPART", json.dumps(n.public_config()))
 
+    def test_send_retries_only_the_failed_notification_channel(self):
+        notifier = Notifier(self.tmp / "hub" / "n.json")
+        notifier.configure_telegram("111:test-token", "42")
+        notifier.configure_webhook("https://example.com/hook")
+        with patch.object(
+            notifier, "_send_telegram", return_value={"channel": "telegram", "ok": True}
+        ) as telegram, patch.object(
+            notifier, "_send_webhook", return_value={"channel": "webhook", "ok": True}
+        ) as webhook:
+            results = notifier.send(
+                NotificationEvent("COMPLETE", "done"),
+                only_channels={"telegram"},
+            )
+
+        self.assertEqual(results, [{"channel": "telegram", "ok": True}])
+        telegram.assert_called_once()
+        webhook.assert_not_called()
+
     def test_command_hook_gets_event_on_stdin_and_env(self):
         out = self.tmp / "hook.json"
         script = ("import json,os,sys; d=json.load(sys.stdin); "
                   f"d['env']=os.environ['KFLEET_EVENT']; open({str(out)!r},'w').write(json.dumps(d))")
         hook = CommandHook(f'"{sys.executable}" -c "{script}"', ["COMPLETE"])
-        self.assertTrue(hook.send(NotificationEvent("COMPLETE", "done; rm -rf /", job_id="j1"))["ok"])
+        event = NotificationEvent(
+            "COMPLETE", "done; rm -rf /", job_id="j1",
+            kaggle_version="7", version_label="CIFAR100_seed44_baseline",
+            version_source="push_ack",
+        )
+        self.assertTrue(hook.send(event)["ok"])
         data = json.loads(out.read_text())
         self.assertEqual((data["env"], data["job_id"], data["message"]), ("COMPLETE", "j1", "done; rm -rf /"))
+        self.assertEqual(data["kaggle_version"], "7")
+        self.assertEqual(data["version_label"], "CIFAR100_seed44_baseline")
         self.assertTrue(hook.send(NotificationEvent("ERROR", "x")).get("skipped"))
+
+    def test_lifecycle_notifications_include_kaggle_version_and_label(self):
+        notifier = MagicMock()
+        self.runner.notifier = notifier
+        job = self.add_job(self.alice, status=JobStatus.SUBMITTED, slug="cifar100-seed44")
+        job.submission_phase = "acknowledged"
+        job.remote_version_after = "7"
+        job.remote_version_source = "push_ack"
+        job.version_label = "CIFAR100_seed44_baseline"
+        self.runner.save_job(job)
+
+        self.runner.notify_status_transition(None, job)
+        pushed = notifier.send.call_args_list[-1].args[0]
+        self.assertEqual(pushed.event_type, "PUSHED")
+        self.assertEqual(pushed.kaggle_version, "7")
+        self.assertEqual(pushed.version_label, "CIFAR100_seed44_baseline")
+        self.assertIn("Kaggle version: 7", pushed.text())
+        self.assertIn("KaggleFleet version label: CIFAR100_seed44_baseline", pushed.text())
+
+        job = self.runner.get_job(job.id)
+        job.status = JobStatus.RUNNING
+        self.runner.save_job(job)
+        self.runner.notify_status_transition(JobStatus.SUBMITTED, job)
+        running = notifier.send.call_args_list[-1].args[0]
+        self.assertEqual(running.event_type, "RUNNING")
+        self.assertEqual(running.kaggle_version, "7")
+        self.assertEqual(running.version_label, "CIFAR100_seed44_baseline")
+
+        job = self.runner.get_job(job.id)
+        job.status = JobStatus.COMPLETE
+        self.runner.save_job(job)
+        self.runner.notify_status_transition(JobStatus.RUNNING, job)
+        complete = notifier.send.call_args_list[-1].args[0]
+        self.assertEqual(complete.event_type, "COMPLETE")
+        self.assertEqual(complete.kaggle_version, "7")
+        self.assertEqual(complete.version_label, "CIFAR100_seed44_baseline")
+
+    def test_run_report_notifications_keep_version_context(self):
+        from kaggle_fleet.worker import FleetWorker
+        from kaggle_fleet.cli import _send_report
+
+        notifier = MagicMock()
+        notifier.enabled_events = ["RUN_REPORT"]
+        self.runner.notifier = notifier
+        job = self.add_job(self.alice, status=JobStatus.COMPLETE, slug="report-seed44")
+        job.remote_version_after = "7"
+        job.remote_version_source = "push_ack"
+        job.version_label = "CIFAR100_seed44_baseline"
+        self.runner.save_job(job)
+
+        worker = FleetWorker(
+            self.runner, auto_download=False, dispatch=False,
+            reload_notifier=False, watchdog=False,
+        )
+        with patch("kaggle_fleet.run_reports.build_run_report", return_value={}), patch(
+            "kaggle_fleet.run_reports.summary_text", return_value="Run report summary"
+        ):
+            worker._send_run_report(job.id)
+        worker_event = notifier.send.call_args.args[0]
+        self.assertEqual(worker_event.event_type, "RUN_REPORT")
+        self.assertEqual(worker_event.kaggle_version, "7")
+        self.assertEqual(worker_event.version_label, "CIFAR100_seed44_baseline")
+
+        notifier.reset_mock()
+        _send_report(None, self.runner, "Manual run report", job=job)
+        cli_event = notifier.send.call_args.args[0]
+        self.assertEqual(cli_event.event_type, "RUN_REPORT")
+        self.assertEqual(cli_event.kaggle_version, "7")
+        self.assertEqual(cli_event.version_label, "CIFAR100_seed44_baseline")
+        self.assertTrue(notifier.send.call_args.kwargs["force"])
 
     def test_status_notifications_fire_once_per_transition(self):
         notifier = MagicMock()
@@ -435,6 +736,148 @@ class TestNotifications(Phase1Base):
             self.runner.check_status(job.id)
         events = [c.args[0].event_type for c in notifier.send.call_args_list]
         self.assertEqual(events, ["COMPLETE"])
+
+    def test_failed_status_notification_is_persisted_and_retried_per_channel(self):
+        notifier = MagicMock()
+        notifier.send.side_effect = [
+            [
+                {"channel": "telegram", "ok": False},
+                {"channel": "webhook", "ok": True},
+            ],
+            [{"channel": "telegram", "ok": True}],
+        ]
+        self.runner.notifier = notifier
+        job = self.add_job(self.alice)
+
+        self.runner._notify_once("COMPLETE", job, "The run completed while the host was offline.")
+
+        pending = self.storage.load_document(
+            "notification_outbox.json", lambda: {"schema_version": 1, "events": []}
+        )["events"]
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["failed_channels"], ["telegram"])
+        self.assertNotIn("COMPLETE", self.runner.get_job(job.id).notification_events)
+
+        self.assertEqual(self.runner.retry_pending_notifications(), 1)
+        self.assertIn("COMPLETE", self.runner.get_job(job.id).notification_events)
+        self.assertEqual(
+            notifier.send.call_args_list[1].kwargs["only_channels"], {"telegram"}
+        )
+        self.assertEqual(
+            self.storage.load_document(
+                "notification_outbox.json", lambda: {"schema_version": 1, "events": []}
+            )["events"],
+            [],
+        )
+
+    def test_worker_retries_pending_notifications_on_next_tick(self):
+        from kaggle_fleet.worker import FleetWorker
+
+        notifier = MagicMock()
+        notifier.send.side_effect = [
+            [{"channel": "telegram", "ok": False}],
+            [{"channel": "telegram", "ok": True}],
+        ]
+        self.runner.notifier = notifier
+        job = self.add_job(self.alice, status=JobStatus.COMPLETE)
+        self.runner._notify_once("COMPLETE", job, "Completed during host downtime.")
+
+        # Simulate a new KaggleFleet process loading the same persisted state.
+        from kaggle_fleet.kaggle_runner import KaggleRunner
+
+        restarted_runner = KaggleRunner(
+            account_manager=self.mgr,
+            notebook_manager=self.runner.notebook_manager,
+            storage=self.storage,
+            outputs_dir=self.runner.outputs_dir,
+            notifier=notifier,
+        )
+        worker = FleetWorker(
+            restarted_runner,
+            reload_notifier=False,
+            dispatch=False,
+            auto_download=False,
+            watchdog=False,
+        )
+        summary = worker.tick()
+
+        self.assertEqual(summary["notifications_retried"], 1)
+        self.assertIn("COMPLETE", restarted_runner.get_job(job.id).notification_events)
+
+    def test_legacy_default_events_are_upgraded_but_custom_events_are_preserved(self):
+        from kaggle_fleet.notifications import DEFAULT_EVENTS
+
+        legacy = [
+            "COMPLETE",
+            "ERROR",
+            "CANCELLED",
+            "PIPELINE_DONE",
+            "TOKEN_INVALID",
+            "QUOTA_DIGEST",
+        ]
+
+        legacy_path = self.tmp / "legacy" / "notifications.json"
+        legacy_path.parent.mkdir(parents=True)
+        legacy_path.write_text(
+            json.dumps({"events": legacy}),
+            encoding="utf-8",
+        )
+
+        notifier = Notifier(legacy_path)
+        self.assertEqual(notifier.enabled_events, DEFAULT_EVENTS)
+
+        saved = json.loads(legacy_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["events"], DEFAULT_EVENTS)
+
+        # Upgrade the intermediate defaults that predate SUBMISSION_UNKNOWN.
+        intermediate_path = self.tmp / "intermediate" / "notifications.json"
+        intermediate_path.parent.mkdir(parents=True)
+        intermediate_path.write_text(
+            json.dumps({
+                "events": [
+                    "QUEUE_ADDED", "PUSHED", "KAGGLE_QUEUED", "RUNNING",
+                    "COMPLETE", "ERROR", "CANCELLED", "PIPELINE_DONE",
+                    "TOKEN_INVALID", "QUOTA_DIGEST",
+                ]
+            }),
+            encoding="utf-8",
+        )
+
+        intermediate = Notifier(intermediate_path)
+        self.assertEqual(intermediate.enabled_events, DEFAULT_EVENTS)
+        intermediate_saved = json.loads(
+            intermediate_path.read_text(encoding="utf-8")
+        )
+        self.assertEqual(intermediate_saved["events"], DEFAULT_EVENTS)
+
+        # Migrate the previous defaults while preserving explicitly custom selections.
+        pre_external_path = self.tmp / "pre_external" / "notifications.json"
+        pre_external_path.parent.mkdir(parents=True)
+        pre_external_path.write_text(
+            json.dumps({
+                "events": [
+                    "QUEUE_ADDED", "PUSHED", "SUBMISSION_UNKNOWN", "KAGGLE_QUEUED",
+                    "RUNNING", "COMPLETE", "ERROR", "CANCELLED", "PIPELINE_DONE",
+                    "TOKEN_INVALID", "QUOTA_DIGEST",
+                ]
+            }),
+            encoding="utf-8",
+        )
+        pre_external = Notifier(pre_external_path)
+        self.assertEqual(pre_external.enabled_events, DEFAULT_EVENTS)
+
+        custom_path = self.tmp / "custom" / "notifications.json"
+        custom_path.parent.mkdir(parents=True)
+        custom_path.write_text(
+            json.dumps({"events": ["ERROR", "RUN_REPORT"]}),
+            encoding="utf-8",
+        )
+
+        custom = Notifier(custom_path)
+        self.assertEqual(custom.enabled_events, ["ERROR", "RUN_REPORT"])
+
+        custom_saved = json.loads(custom_path.read_text(encoding="utf-8"))
+        self.assertEqual(custom_saved["events"], ["ERROR", "RUN_REPORT"])
 
     def test_notifier_errors_never_break_the_runner(self):
         self.runner.notifier = MagicMock()
@@ -476,11 +919,11 @@ class TestUsageReport(Phase1Base):
         self.assertIn("&lt;script&gt;", html)
 
     def test_since_parsing(self):
-        now = datetime(2026, 11, 25, 12, tzinfo=timezone.utc)
+        now = datetime(2026, 11, 25, 12, tzinfo=UTC)
         self.assertIsNone(parse_since("all", now))
         self.assertEqual(parse_since("7d", now), now - timedelta(days=7))
-        self.assertEqual(parse_since("2026-11-01", now), datetime(2026, 11, 1, tzinfo=timezone.utc))
-        self.assertEqual(parse_since(None, now), datetime(2026, 11, 21, tzinfo=timezone.utc))
+        self.assertEqual(parse_since("2026-11-01", now), datetime(2026, 11, 1, tzinfo=UTC))
+        self.assertEqual(parse_since(None, now), datetime(2026, 11, 21, tzinfo=UTC))
         with self.assertRaises(ValueError):
             parse_since("last tuesday", now)
 

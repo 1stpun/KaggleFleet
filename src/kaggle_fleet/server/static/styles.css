@@ -155,8 +155,23 @@ main { max-width: 1280px; margin: 0 auto; padding: 24px; }
 .meta { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; font-size: 12px; }
 .meta dt { color: var(--text-3); }
 .meta dd { color: var(--text); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.acct-foot { display: flex; align-items: center; gap: 6px; padding-top: 12px; border-top: 1px solid var(--border); }
-.acct-foot .spacer { flex: 1; }
+.acct-foot {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  align-items: stretch;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.acct-foot .spacer {
+  display: none;
+}
+.acct-foot button {
+  width: 100%;
+  min-width: 0;
+  justify-content: center;
+  white-space: nowrap;
+}
 
 .meter-row { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px; }
 .meter-row strong { font-variant-numeric: tabular-nums; }
@@ -185,8 +200,26 @@ main { max-width: 1280px; margin: 0 auto; padding: 24px; }
 @keyframes pulse { 50% { opacity: .3; } }
 
 /* ---------------------------------------------------------------- launch */
-.launch { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 18px; align-items: start; }
-.nb-list { display: flex; flex-direction: column; gap: 8px; }
+.launch {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  gap: 18px;
+  align-items: start;
+  min-width: 0;
+}
+.nb-search { margin: 8px 0 12px; }
+.nb-search .input { margin-top: 5px; }
+.nb-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: calc(100vh - 330px);
+  min-height: 120px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 2px 8px 8px 2px;
+  overscroll-behavior: contain;
+}
 .nb {
   display: flex; align-items: center; gap: 14px; padding: 12px 14px; cursor: pointer;
   transition: border-color .15s, background .15s; text-align: left; width: 100%;
@@ -203,8 +236,44 @@ main { max-width: 1280px; margin: 0 auto; padding: 24px; }
 .nb-sub { display: block; font-size: 12px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nb-dir { font-size: 11px; color: var(--text-3); margin: -6px 0 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.panel { position: sticky; top: 76px; padding: 18px; }
-.panel h3 { font-size: 16px; font-weight: 700; margin-bottom: 14px; display: flex; align-items: center; gap: 8px; }
+.panel {
+  position: sticky;
+  top: 76px;
+  height: calc(100vh - 92px);
+  max-height: calc(100vh - 92px);
+  min-height: 0;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+.panel h3 {
+  flex: none;
+  font-size: 16px;
+  font-weight: 700;
+  margin: 0;
+  padding: 18px 18px 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.panel-fields {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px 18px;
+  overscroll-behavior: contain;
+}
+.panel-footer {
+  flex: none;
+  padding: 12px 18px 18px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
 .form { display: flex; flex-direction: column; gap: 14px; }
 .field label, .label { display: block; font-size: 12px; font-weight: 600; color: var(--text-2); margin-bottom: 5px; }
 .hint { font-size: 11px; color: var(--text-3); margin-top: 4px; }
@@ -243,7 +312,7 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .table .kid { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-actions { display: inline-flex; gap: 4px; }
 .filters { display: flex; gap: 8px; align-items: center; }
-.filters select { width: auto; }
+.filters select { width: auto; min-width: 150px; }
 .toggle-line { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); cursor: pointer; }
 .toggle-line input { accent-color: var(--accent); }
 
@@ -305,7 +374,8 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13px; }
 /* ------------------------------------------------------------ responsive */
 @media (max-width: 980px) {
   .launch { grid-template-columns: 1fr; }
-  .panel { position: static; }
+  .nb-list { max-height: 32vh; }
+  .panel { position: static; height: min(72vh, 760px); max-height: calc(100vh - 110px); }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 760px) {
@@ -350,6 +420,17 @@ a.btn { text-decoration: none; }
 .files-list button:hover, .files-list button.selected { background: var(--accent-soft); }
 .files-list .fname { flex: 1; min-width: 0; font-family: var(--mono); word-break: break-all; }
 .files-list .fsize { color: var(--text-3); white-space: nowrap; }
+.remote-output-list { max-height: 42vh; }
+.remote-output-item {
+  display: flex; width: 100%; gap: 9px; align-items: center;
+  padding: 9px 11px; border-bottom: 1px solid var(--border);
+  color: var(--text); cursor: pointer; font-size: 12px;
+}
+.remote-output-item:hover { background: var(--accent-soft); }
+.remote-output-item input { width: 16px; height: 16px; flex: none; accent-color: var(--accent); }
+.remote-output-item.disabled { opacity: .55; cursor: not-allowed; }
+.remote-output-item .fname { flex: 1; min-width: 0; font-family: var(--mono); overflow-wrap: anywhere; }
+.remote-output-item .fsize { color: var(--text-3); white-space: normal; text-align: right; }
 .files-preview { min-width: 0; overflow: auto; max-height: 62vh; }
 .files-preview img { max-width: 100%; height: auto; background: #fff; border-radius: 6px; border: 1px solid var(--border); }
 .files-preview pre { min-height: 0; }
@@ -376,3 +457,6 @@ details.more { border: 1px solid var(--border); border-radius: 8px; padding: 8px
 details.more summary { cursor: pointer; font-weight: 600; font-size: 13px; color: var(--text-2); }
 details.more[open] summary { margin-bottom: 12px; }
 @media (max-width: 980px) { .settings-grid { grid-template-columns: 1fr; } }
+
+.remote-output-item.disabled { opacity: .55; cursor: not-allowed; }
+#remote-download-meter { min-width: 0; }

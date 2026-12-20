@@ -4,7 +4,7 @@ import json
 import shutil
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -55,7 +55,7 @@ class TestWebApi(unittest.TestCase):
     def test_gpu_usage_counts_gpu_runs_in_quota_week_only(self):
         # Wednesday noon; with the default Saturday 00:00 UTC reset the quota
         # week started 108 h earlier (Sat 14 Nov 00:00).
-        now = datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
         def iso(h):
             return (now - timedelta(hours=h)).isoformat()
 
@@ -88,14 +88,14 @@ class TestWebApi(unittest.TestCase):
         self.assertEqual(u["active_jobs"], 2)
 
     def test_quota_window_and_reset_override(self):
-        wed = datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc)
+        wed = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
         start, reset = config.quota_window(wed)
-        self.assertEqual(start, datetime(2026, 11, 14, 0, 0, tzinfo=timezone.utc))
-        self.assertEqual(reset, datetime(2026, 11, 21, 0, 0, tzinfo=timezone.utc))
+        self.assertEqual(start, datetime(2026, 11, 14, 0, 0, tzinfo=UTC))
+        self.assertEqual(reset, datetime(2026, 11, 21, 0, 0, tzinfo=UTC))
         with patch.dict("os.environ", {"KAGGLE_FLEET_QUOTA_RESET": "wed 17:30"}):
             start, reset = config.quota_window(wed)
-        self.assertEqual(start, datetime(2026, 11, 11, 17, 30, tzinfo=timezone.utc))
-        self.assertEqual(reset, datetime(2026, 11, 18, 17, 30, tzinfo=timezone.utc))
+        self.assertEqual(start, datetime(2026, 11, 11, 17, 30, tzinfo=UTC))
+        self.assertEqual(reset, datetime(2026, 11, 18, 17, 30, tzinfo=UTC))
         with patch.dict("os.environ", {"KAGGLE_FLEET_QUOTA_RESET": "garbage"}):
             self.assertEqual(config.quota_reset_schedule(), (5, 0, 0))
         info = quota_info(wed)
@@ -112,11 +112,70 @@ class TestWebApi(unittest.TestCase):
                 completed_at=created.replace("T0", "T1")))
         run.return_value = MagicMock(returncode=0, stdout='[{"time":600.0}]', stderr="")
         with patch("kaggle_fleet.config.quota_window",
-                   return_value=(datetime(2026, 11, 14, tzinfo=timezone.utc),
-                                 datetime(2026, 11, 21, tzinfo=timezone.utc))):
+                   return_value=(datetime(2026, 11, 14, tzinfo=UTC),
+                                 datetime(2026, 11, 21, tzinfo=UTC))):
             self.assertEqual(self.runner.refresh_runtimes(), 1)
         self.assertIsNone(self.runner.get_job("old").runtime_seconds)
         self.assertEqual(self.runner.get_job("new").runtime_seconds, 600.0)
+
+    def test_refresh_reads_runtime_from_exact_acknowledged_old_version(self):
+        old = JobRecord(
+            id="old-pinned",
+            account_id=self.acc.id,
+            username="alpha",
+            kernel_slug="same",
+            kernel_id="alpha/same",
+            title="old version",
+            notebook_path="",
+            staging_path="",
+            status=JobStatus.COMPLETE,
+            submitted_at="2026-12-18T10:00:00+00:00",
+            started_at="2026-12-18T10:01:00+00:00",
+            completed_at="2026-12-18T10:11:00+00:00",
+            remote_version_after="7",
+            remote_version_source="push_ack",
+        )
+        newer = JobRecord(
+            id="new-pinned",
+            account_id=self.acc.id,
+            username="alpha",
+            kernel_slug="same",
+            kernel_id="alpha/same",
+            title="new version",
+            notebook_path="",
+            staging_path="",
+            status=JobStatus.COMPLETE,
+            submitted_at="2026-12-18T11:00:00+00:00",
+            started_at="2026-12-18T11:01:00+00:00",
+            completed_at="2026-12-18T11:11:00+00:00",
+            runtime_seconds=120.0,
+            remote_version_after="8",
+            remote_version_source="push_ack",
+        )
+        self.runner.save_job(old)
+        self.runner.save_job(newer)
+        calls = []
+
+        def run_kaggle(_account, args, timeout=60):
+            calls.append(list(args))
+            return MagicMock(
+                returncode=0,
+                stdout='[{"stream_name":"stdout","time":600.0,"data":"done"}]',
+                stderr="",
+            )
+
+        with patch.object(self.mgr, "run_kaggle", side_effect=run_kaggle), patch(
+            "kaggle_fleet.config.quota_window",
+            return_value=(
+                datetime(2026, 12, 12, tzinfo=UTC),
+                datetime(2026, 12, 19, tzinfo=UTC),
+            ),
+        ):
+            self.assertEqual(self.runner.refresh_runtimes(), 1)
+
+        self.assertEqual(calls, [["kernels", "logs", "alpha/same/7"]])
+        self.assertEqual(self.runner.get_job(old.id).runtime_seconds, 600.0)
+        self.assertEqual(self.runner.get_job(newer.id).runtime_seconds, 120.0)
 
     def test_runtime_from_logs(self):
         logs = ('[{"stream_name":"stdout","time":3.5,"data":"a"}\n'

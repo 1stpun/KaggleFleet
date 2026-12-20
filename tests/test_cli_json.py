@@ -57,7 +57,13 @@ class TestCliJson(unittest.TestCase):
         code, data = self.run_cli("account", "list", "--json")
         self.assertEqual(len(data["accounts"]), 1)
         self.assertTrue(data["accounts"][0]["active"])
-        self.assertEqual(data["accounts"][0]["usage"], {"gpu_hours": 0.0, "tpu_hours": 0.0, "active_jobs": 0})
+        self.assertEqual(data["accounts"][0]["usage"], {
+            "gpu_hours": 0.0,
+            "tpu_hours": 0.0,
+            "active_jobs": 0,
+            "active_accelerator_jobs": 0,
+            "active_unknown_hardware_jobs": 0,
+        })
 
     def test_global_flag_position_is_flexible(self):
         a = self.run_cli("--json", "--notebooks-dir", str(FIXTURE_NOTEBOOKS), "notebook", "list")
@@ -69,8 +75,8 @@ class TestCliJson(unittest.TestCase):
         code, data = self.run_cli("notebook", "inspect", "00_data_prep.ipynb", "--json",
                                   "--notebooks-dir", str(FIXTURE_NOTEBOOKS))
         self.assertEqual(code, 0)
-        self.assertEqual(data["notebook"]["slug"], "nb-00-data-prep")
-        self.assertEqual(data["notebook"]["title"], "Data Preparation")
+        self.assertEqual(data["notebook"]["slug"], "00-data-prep")
+        self.assertEqual(data["notebook"]["title"], "00_data_prep")
         self.assertTrue(data["cell_preview"])
 
     def test_errors_are_json_with_nonzero_exit(self):
@@ -90,8 +96,10 @@ class TestCliJson(unittest.TestCase):
                                   "--dataset", "alice/data", "--competition", "titanic")
         self.assertEqual(code, 0)
         self.assertTrue(data["success"])
-        self.assertEqual(data["job"]["status"], "RUNNING")
-        self.assertEqual(data["job"]["kernel_id"], "alice/nb-02-train-closed-end")
+        self.assertEqual(data["job"]["status"], "SUBMITTED")
+        self.assertIsNotNone(data["job"]["submitted_at"])
+        self.assertIsNone(data["job"]["started_at"])
+        self.assertEqual(data["job"]["kernel_id"], "alice/02-train-closed-end")
         self.assertEqual(data["job"]["competition_sources"], ["titanic"])
 
         code, data = self.run_cli("run", "list", "--json")

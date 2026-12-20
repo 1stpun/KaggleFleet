@@ -4,6 +4,7 @@
 
 const AUTO_ACCOUNT = "__auto__";
 const ACTIVE_STATES = ["QUEUED", "RUNNING", "STAGING", "SUBMITTED", "UNKNOWN"];
+const ACTIVE_JOB_BADGE_STATES = ["QUEUED", "RUNNING", "STAGING", "SUBMITTED"];
 
 const S = {
   tab: "accounts",
@@ -20,6 +21,10 @@ const S = {
   pipelines: [],
   openPipelines: new Set(),
   filesJobId: null,
+  remoteOutputsJobId: null,
+  remoteOutputsVersion: null,
+  remoteOutputsDestination: null,
+  remoteDownloadTaskId: null,
   launchMode: "run",
   notify: null,
   editId: null,
@@ -40,6 +45,16 @@ function esc(v) {
 
 function icon(name, cls = "icon") {
   return `<svg class="${cls}"><use href="#i-${name}"/></svg>`;
+}
+
+function kaggleKernelUrl(kernelId) {
+  const parts = String(kernelId || "").split("/");
+  if (parts.length !== 2) return null;
+  const [owner, slug] = parts;
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(owner) || !/^[A-Za-z0-9_-]{1,64}$/.test(slug)) {
+    return null;
+  }
+  return `https://www.kaggle.com/code/${encodeURIComponent(owner)}/${encodeURIComponent(slug)}`;
 }
 
 async function api(path, options = {}) {
@@ -107,11 +122,21 @@ function resetLabel() {
 }
 
 function quotaHours(acc) {
+  const actual = acc.quota_actual && acc.quota_actual.resources
+    && acc.quota_actual.resources.GPU;
+  if (actual && Number.isFinite(actual.total_hours)) return actual.total_hours;
   const m = /(\d+(?:\.\d+)?)\s*h/i.exec(acc.quota_notes || "");
   return m ? parseFloat(m[1]) : 30;
 }
 
 function hoursLeft(acc) {
+  const actual = acc.quota_actual && acc.quota_actual.resources
+    && acc.quota_actual.resources.GPU;
+  if (actual && Number.isFinite(actual.remaining_hours)) {
+    return Math.max(0, actual.remaining_hours);
+  }
+  // Advisory fallback for launch hints only. The quota dashboard never
+  // presents this estimate as an actual Kaggle quota reading.
   return Math.max(0, quotaHours(acc) - ((acc.usage && acc.usage.gpu_hours) || 0));
 }
 
@@ -152,7 +177,7 @@ function switchTab(tab) {
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("hidden", p.id !== `tab-${tab}`));
   if (location.hash !== "#" + tab) history.replaceState(null, "", "#" + tab);
-  if (tab === "jobs") loadJobs();
+  if (tab === "jobs") loadJobs({ refreshStatuses: true });
   if (tab === "launch") renderAccountSelect();
   if (tab === "queue") loadQueue();
   if (tab === "settings") loadSettings();
@@ -196,7 +221,10 @@ async function loadAccounts() {
     const d = await api("/api/accounts");
     S.accounts = d.accounts || [];
     S.activeId = d.active_account_id;
-    S.quotaResetAt = d.quota_reset_at || null;
+    const actualReset = S.accounts
+      .map((a) => a.quota_actual?.resources?.GPU?.refresh_at)
+      .find(Boolean);
+    S.quotaResetAt = actualReset || d.quota_reset_at || null;
     renderAccounts();
     renderAccountSelect();
     renderJobsFilter();
@@ -207,17 +235,40 @@ async function loadAccounts() {
 
 function renderAccounts() {
   const accs = S.accounts;
-  const used = accs.reduce((t, a) => t + ((a.usage && a.usage.gpu_hours) || 0), 0);
-  const total = accs.reduce((t, a) => t + quotaHours(a), 0);
-  const running = accs.reduce((t, a) => t + ((a.usage && a.usage.active_jobs) || 0), 0);
+  const gpuRows = accs
+    .map((a) => a.quota_actual?.resources?.GPU)
+    .filter((q) => q && Number.isFinite(q.used_hours)
+      && Number.isFinite(q.remaining_hours) && Number.isFinite(q.total_hours));
+
+  const used = gpuRows.reduce((sum, q) => sum + q.used_hours, 0);
+  const left = gpuRows.reduce((sum, q) => sum + q.remaining_hours, 0);
+  const total = gpuRows.reduce((sum, q) => sum + q.total_hours, 0);
+  const running = accs.reduce(
+    (sum, a) => sum + ((a.usage && a.usage.active_jobs) || 0), 0
+  );
   const valid = accs.filter((a) => a.status === "valid").length;
+  const staleCount = accs.filter(
+    (a) => a.quota_actual?.status === "stale"
+  ).length;
+  const unavailableCount = accs.filter(
+    (a) => !a.quota_actual?.resources?.GPU
+  ).length;
 
   $("stat-accounts").textContent = accs.length;
-  $("stat-accounts-note").textContent = accs.length ? `${valid} verified` : "add one to start";
-  $("stat-used").textContent = used.toFixed(1) + " h";
-  $("stat-left").textContent = Math.max(0, total - used).toFixed(1) + " h";
-  $("stat-left-note").textContent = `of ${total.toFixed(0)} h weekly`;
-  $("stat-used-note").textContent = resetLabel() || "tracked by KaggleFleet";
+  $("stat-accounts-note").textContent = accs.length
+    ? `${valid} verified` : "add one to start";
+  $("stat-used").textContent = gpuRows.length ? used.toFixed(1) + " h" : "—";
+  $("stat-left").textContent = gpuRows.length ? left.toFixed(1) + " h" : "—";
+  $("stat-left-note").textContent = gpuRows.length
+    ? `of ${total.toFixed(1)} h · ${gpuRows.length}/${accs.length} accounts`
+    : "Kaggle quota unavailable";
+
+  const quotaNotes = [];
+  if (resetLabel()) quotaNotes.push(resetLabel());
+  if (staleCount) quotaNotes.push(`${staleCount} stale`);
+  if (unavailableCount) quotaNotes.push(`${unavailableCount} unavailable`);
+  $("stat-used-note").textContent = quotaNotes.join(" · ")
+    || (gpuRows.length ? "Live Kaggle quota" : "No quota data");
   $("stat-running").textContent = running;
 
   const grid = $("accounts-grid");
@@ -236,13 +287,25 @@ function renderAccounts() {
 
   grid.innerHTML = accs.map((a) => {
     const active = a.id === S.activeId;
-    const usedH = (a.usage && a.usage.gpu_hours) || 0;
-    const quota = quotaHours(a);
-    const pct = Math.min(100, (usedH / quota) * 100);
+    const quotaActual = a.quota_actual || {};
+    const gpu = quotaActual.resources?.GPU;
+    const tpu = quotaActual.resources?.TPU;
+    const usedH = gpu ? gpu.used_hours : null;
+    const totalH = gpu ? gpu.total_hours : null;
+    const leftH = gpu ? gpu.remaining_hours : null;
+    const pct = gpu && totalH > 0
+      ? Math.min(100, (usedH / totalH) * 100) : 0;
     const meterCls = pct >= 90 ? "bad" : pct >= 70 ? "warn" : "";
     const st = a.status || "untested";
     const stCls = st === "valid" ? "ok" : st === "invalid" ? "bad" : "";
-    const jobs = (a.usage && a.usage.active_jobs) || 0;
+    const usage = a.usage || {};
+    const jobs = usage.active_jobs || 0;
+    const acceleratorJobs = usage.active_accelerator_jobs ?? jobs;
+    const unknownHardwareJobs = usage.active_unknown_hardware_jobs || 0;
+    const quotaStatus = quotaActual.status || "unavailable";
+    const quotaCls = quotaStatus === "fresh" ? "ok"
+      : quotaStatus === "stale" ? "warn" : "bad";
+
     return `
       <article class="card acct ${active ? "is-active" : ""}">
         <div class="acct-head">
@@ -254,22 +317,46 @@ function renderAccounts() {
           <div class="acct-badges">
             <span class="badge ${stCls}">${esc(st)}</span>
             ${active ? '<span class="badge info">active</span>' : ""}
+            <span class="badge ${quotaCls}">quota ${esc(quotaStatus)}</span>
           </div>
         </div>
 
         <div>
-          <div class="meter-row"><span class="muted">GPU · this week</span><strong>${usedH.toFixed(1)} / ${quota} h</strong></div>
-          <div class="meter ${meterCls}"><span style="width:${pct.toFixed(1)}%"></span></div>
+          <div class="meter-row">
+            <span class="muted">GPU · Kaggle weekly quota</span>
+            <strong>${gpu
+              ? `${usedH.toFixed(1)} / ${totalH.toFixed(1)} h · ${leftH.toFixed(1)} left`
+              : "Unavailable"}</strong>
+          </div>
+          <div class="meter ${meterCls}">
+            <span style="width:${pct.toFixed(1)}%"></span>
+          </div>
         </div>
 
         <dl class="meta">
-          <dt>Sign-in</dt><dd>${a.auth_type === "oauth_token" ? "Browser (OAuth)" : "API key"}</dd>
+          <dt>GPU remaining</dt>
+          <dd>${gpu ? `${leftH.toFixed(2)} / ${totalH.toFixed(2)} h` : "—"}</dd>
+          <dt>GPU reset</dt>
+          <dd>${gpu ? esc(fmtTime(gpu.refresh_at)) : "—"}</dd>
+          <dt>TPU used / left</dt>
+          <dd>${tpu
+            ? `${tpu.used_hours.toFixed(2)} / ${tpu.remaining_hours.toFixed(2)} h`
+            : "—"}</dd>
+          <dt>Quota fetched</dt>
+          <dd>${esc(fmtTime(quotaActual.fetched_at))}</dd>
           <dt>Running jobs</dt><dd>${jobs}</dd>
-          <dt>Last checked</dt><dd>${esc(fmtTime(a.last_used_at))}</dd>
+          <dt>Confirmed GPU/TPU sessions</dt><dd>${acceleratorJobs} / 2</dd>
+          <dt>External hardware unknown</dt>
+          <dd>${unknownHardwareJobs > 0
+            ? `${unknownHardwareJobs} · not counted as confirmed GPU/TPU slots`
+            : "0"}</dd>
+          <dt>Sign-in</dt><dd>${a.auth_type === "oauth_token" ? "Browser (OAuth)" : "API key"}</dd>
+          ${quotaActual.error ? `<dt>Quota note</dt><dd title="${esc(quotaActual.error)}">${esc(quotaActual.error)}</dd>` : ""}
           ${a.notes ? `<dt>Notes</dt><dd title="${esc(a.notes)}">${esc(a.notes)}</dd>` : ""}
         </dl>
 
         <div class="acct-foot">
+          <button class="btn btn-sm" data-acc="quota-refresh" data-id="${esc(a.id)}">${icon("refresh")}Refresh quota</button>
           ${active ? "" : `<button class="btn btn-sm" data-acc="switch" data-id="${esc(a.id)}">${icon("star")}Make active</button>`}
           <button class="btn btn-sm" data-acc="test" data-id="${esc(a.id)}">${icon("check")}Test</button>
           <button class="btn btn-sm" data-acc="launch" data-id="${esc(a.id)}">${icon("rocket")}Launch</button>
@@ -295,7 +382,11 @@ async function accountAction(action, id, btn) {
     if (!confirm(`Remove @${acc.username} from KaggleFleet?\n\nThis deletes its stored sign-in on this machine only; the Kaggle account itself is not affected.`)) return;
   }
   const old = btn ? btn.innerHTML : "";
-  if (btn) { btn.disabled = true; if (action === "test") btn.textContent = "Testing…"; }
+  if (btn) {
+    btn.disabled = true;
+    if (action === "test") btn.textContent = "Testing…";
+    if (action === "quota-refresh") btn.textContent = "Refreshing…";
+  }
   try {
     if (action === "switch") {
       await api(`/api/accounts/${encodeURIComponent(id)}/switch`, { method: "POST" });
@@ -303,6 +394,18 @@ async function accountAction(action, id, btn) {
     } else if (action === "test") {
       const d = await api(`/api/accounts/${encodeURIComponent(id)}/test`, { method: "POST" });
       toast(d.message, d.valid ? "success" : "error");
+    } else if (action === "quota-refresh") {
+      const d = await api(
+        `/api/accounts/${encodeURIComponent(id)}/quota/refresh`,
+        { method: "POST" },
+      );
+      const q = d.quota_actual || {};
+      toast(
+        q.status === "fresh"
+          ? `Kaggle quota refreshed for @${acc.username}`
+          : (q.error || `Quota status: ${q.status || "unavailable"}`),
+        q.status === "fresh" ? "success" : q.status === "stale" ? "info" : "error",
+      );
     } else if (action === "delete") {
       await api(`/api/accounts/${encodeURIComponent(id)}`, { method: "DELETE" });
       toast(`Removed @${acc.username}`, "info");
@@ -480,51 +583,118 @@ async function loadNotebooks() {
     const d = await api("/api/notebooks");
     S.notebooks = d.notebooks || [];
     $("nb-dir").textContent = d.directory || "";
+    if ($("nb-dir-input") && document.activeElement !== $("nb-dir-input")) {
+      $("nb-dir-input").value = d.directory || "";
+    }
+    if (S.selectedNb && !S.notebooks.some((n) => n.path === S.selectedNb)) S.selectedNb = null;
     renderNotebooks();
   } catch (e) {
     toast("Could not load notebooks: " + e.message, "error");
   }
 }
 
+async function setNotebooksDirectory() {
+  const input = $("nb-dir-input");
+  const path = input ? input.value.trim() : "";
+  if (!path) return toast("Enter an absolute notebook folder path", "error");
+  const button = document.querySelector('[data-action="set-notebooks-dir"]');
+  if (button) button.disabled = true;
+  try {
+    const d = await api("/api/notebooks/directory", { method: "POST", body: { path } });
+    S.notebooks = d.notebooks || [];
+    S.selectedNb = null;
+    $("nb-dir").textContent = d.directory || path;
+    input.value = d.directory || path;
+    renderNotebooks();
+    toast(`Notebook folder updated: ${d.count ?? S.notebooks.length} found`, "success");
+  } catch (e) {
+    toast("Could not change notebook folder: " + e.message, "error");
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
 function renderNotebooks() {
   const sel = $("f-notebook");
   sel.innerHTML = `<option value="" disabled ${S.selectedNb ? "" : "selected"}>Choose a notebook…</option>` +
-    S.notebooks.map((n) => `<option value="${esc(n.name)}" ${S.selectedNb === n.name ? "selected" : ""}>${esc(n.name)}</option>`).join("");
+    S.notebooks.map((n) => {
+      const key = n.path || n.name;
+      const label = n.relative_path || n.name;
+      return `<option value="${esc(key)}" ${S.selectedNb === key ? "selected" : ""}>${esc(label)}</option>`;
+    }).join("");
 
   const list = $("notebooks-list");
   if (!S.notebooks.length) {
     list.innerHTML = `<div class="card empty"><h3>No notebooks found</h3><p>Add .ipynb files to the notebooks folder and rescan.</p></div>`;
     return;
   }
-  list.innerHTML = S.notebooks.map((n) => {
+
+  const query = ($("nb-search")?.value || "").trim().toLocaleLowerCase();
+  const visibleNotebooks = query
+    ? S.notebooks.filter((n) =>
+        [n.title, n.name, n.relative_path, n.path].some((value) =>
+          String(value || "").toLocaleLowerCase().includes(query)
+        )
+      )
+    : S.notebooks;
+
+  if (!visibleNotebooks.length) {
+    list.innerHTML = `<div class="card empty"><h3>No matching notebooks</h3><p>Try another title or file name.</p></div>`;
+    return;
+  }
+
+  list.innerHTML = visibleNotebooks.map((n) => {
     const num = (/^(\d+)/.exec(n.name) || [, "nb"])[1];
     return `
-      <button type="button" class="card nb ${S.selectedNb === n.name ? "selected" : ""}" data-nb="${esc(n.name)}">
+      <button type="button" class="card nb ${S.selectedNb === (n.path || n.name) ? "selected" : ""}" data-nb="${esc(n.path || n.name)}">
         <span class="nb-num">${esc(num)}</span>
         <span class="nb-body">
           <span class="nb-title">${esc(n.title)}</span>
-          <span class="nb-sub mono">${esc(n.name)} · ${n.code_cells} code cells · ${(n.file_size_bytes / 1024).toFixed(0)} KB</span>
+          <span class="nb-sub mono">${esc(n.relative_path || n.name)} · ${n.code_cells} code cells · ${(n.file_size_bytes / 1024).toFixed(0)} KB</span>
         </span>
       </button>`;
   }).join("");
 }
 
-function selectNotebook(name) {
-  const nb = S.notebooks.find((n) => n.name === name);
+function deriveKernelSlug(title) {
+  return String(title || "")
+    .replace(/[^a-zA-Z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .toLowerCase()
+    .slice(0, 50)
+    .replace(/-+$/g, "");
+}
+
+function updateKernelSlugFromTitle() {
+  $("f-slug").value = deriveKernelSlug($("f-title").value);
+}
+
+function selectNotebook(path) {
+  const nb = S.notebooks.find((n) => (n.path || n.name) === path || n.name === path);
   if (!nb) return;
-  S.selectedNb = name;
-  $("f-notebook").value = name;
+  const key = nb.path || nb.name;
+  S.selectedNb = key;
+  $("f-notebook").value = key;
   $("f-title").value = nb.title;
-  $("f-slug").value = nb.slug;
+  updateKernelSlugFromTitle();
   $("launch-heading").textContent = nb.title;
-  document.querySelectorAll(".nb").forEach((el) => el.classList.toggle("selected", el.dataset.nb === name));
+  document.querySelectorAll(".nb").forEach((el) => el.classList.toggle("selected", el.dataset.nb === key));
 }
 
 // Preview of the server's `--account auto` choice (the server makes the real
-// pick): valid, a free session slot, most GPU hours left.
+// pick): valid, a confirmed free slot, fewest unknown-hardware runs, then the
+// most GPU hours left.
 function bestAccount() {
-  const usable = S.accounts.filter((a) => a.status === "valid" && ((a.usage && a.usage.active_jobs) || 0) < 2);
-  return usable.sort((a, b) => hoursLeft(b) - hoursLeft(a))[0] || null;
+  const usable = S.accounts.filter((a) => {
+    const usage = a.usage || {};
+    const activeAcceleratorJobs = usage.active_accelerator_jobs ?? usage.active_jobs ?? 0;
+    return a.status === "valid" && activeAcceleratorJobs < 2;
+  });
+  return usable.sort((a, b) => {
+    const aUnknown = (a.usage && a.usage.active_unknown_hardware_jobs) || 0;
+    const bUnknown = (b.usage && b.usage.active_unknown_hardware_jobs) || 0;
+    return aUnknown - bUnknown || hoursLeft(b) - hoursLeft(a);
+  })[0] || null;
 }
 
 function renderAccountSelect() {
@@ -605,7 +775,11 @@ function launchBody(acc, auto) {
     auto_download: $("f-download").checked,
     strip_outputs: $("f-strip").checked,
     title: $("f-title").value.trim() || undefined,
-    slug: $("f-slug").value.trim() || undefined,
+    version_label: S.launchMode === "run" ? ($("f-version-label").value.trim() || undefined) : undefined,
+    // Save & Run All derives the kernel slug server-side. Omitting the
+    // prefilled slug lets the controller distinguish a default title from
+    // an intentional custom title and preserve automatic config fingerprints.
+    slug: S.launchMode === "run" ? undefined : ($("f-slug").value.trim() || undefined),
     dataset_sources: csv("f-datasets"),
     competition_sources: csv("f-competitions"),
     kernel_sources: csv("f-kernels"),
@@ -689,7 +863,7 @@ function showReview(payload, requestBody) {
       const cls = status === "pass" ? "ok" : status === "fail" ? "bad" : "warn";
       return `<div class="review-check">
         <span class="badge ${cls}">${esc(status)}</span>
-        <span>${esc(check.name || "check")}: ${esc(check.message || "")}</span>
+        <span>${esc(check.name || "check")}: ${esc(check.detail || check.message || "")}</span>
       </div>`;
     }).join("")
     : `<p class="muted small">No individual preflight checks were returned.</p>`;
@@ -957,6 +1131,12 @@ async function submitEdit(ev) {
 
 // ----------------------------------------------------------------- settings
 const EVENT_HELP = {
+  QUEUE_ADDED: "notebook added to KaggleFleet Queue",
+  PUSHED: "Kaggle accepted the notebook push",
+  SUBMISSION_UNKNOWN: "Kaggle could not confirm whether the push was accepted; inspect before retrying",
+  EXTERNAL_RUN_DETECTED: "notebook run detected from a linked account on Kaggle.com",
+  KAGGLE_QUEUED: "Kaggle placed the notebook in its execution queue",
+  RUNNING: "notebook execution started on Kaggle",
   COMPLETE: "run finished", DOWNLOADED: "outputs downloaded", ERROR: "run failed", CANCELLED: "run cancelled",
   QUEUE_EMPTY: "queue drained", TOKEN_INVALID: "sign-in stopped working", PIPELINE_DONE: "pipeline finished",
   QUOTA_DIGEST: "weekly unused-quota digest", RUN_REPORT: "run summary after download",
@@ -1161,19 +1341,37 @@ function renderJobsFilter() {
   sel.value = prev;
 }
 
-async function loadJobs() {
+async function loadJobs({ refreshStatuses = false } = {}) {
   try {
     const filter = $("jobs-filter").value;
-    const d = await api("/api/runs?limit=100" + (filter ? "&account=" + encodeURIComponent(filter) : ""));
+    const statusFilter = $("jobs-status-filter").value;
+    const params = new URLSearchParams({ limit: "100" });
+    if (filter) params.set("account", filter);
+    if (statusFilter) params.set("status", statusFilter);
+    const url = `/api/runs?${params.toString()}`;
+
+    let d = await api(url);
     S.jobs = d.jobs || [];
     renderJobs();
+
+    if (refreshStatuses) {
+      const checked = await refreshLiveStatuses({ reload: false });
+      if (checked > 0) {
+        d = await api(url);
+        S.jobs = d.jobs || [];
+        renderJobs();
+        loadAccounts();
+      }
+    }
   } catch (e) {
     console.error(e);
   }
 }
 
 function renderJobs() {
-  const active = S.jobs.filter((j) => ACTIVE_STATES.includes(j.status)).length;
+  const active = S.jobs.filter((j) =>
+    ACTIVE_JOB_BADGE_STATES.includes(j.status) && !j.status_uncertain
+  ).length;
   const count = $("active-jobs-count");
   count.textContent = active;
   count.classList.toggle("hidden", !active);
@@ -1185,7 +1383,7 @@ function renderJobs() {
   }
   body.innerHTML = S.jobs.map((j) => {
     const live = ACTIVE_STATES.includes(j.status);
-    const lastLine = (j.error_message || j.last_log_snippet || "").trim().split("\n").pop() || "—";
+    const lastLine = (j.status_poll_error || j.error_message || j.last_log_snippet || "").trim().split("\n").pop() || "—";
     const done = ["COMPLETE", "DOWNLOADED"].includes(j.status);
     const p = j.progress;
     const prog = live && p && (p.percent != null || p.metrics) ? `
@@ -1194,16 +1392,39 @@ function renderJobs() {
           <span class="small faint">${esc([progressLabel(p), ...Object.entries(p.metrics || {}).slice(0, 2).map(([k, v]) => `${k}=${fmtNum(v)}`)].filter(Boolean).join(" · "))}</span>
         </div>` : "";
     const operatorPinned = j.remote_version_source === "operator_attestation";
+    const pushAcknowledged = j.remote_version_source === "push_ack" && Boolean(j.remote_version_after);
+    const externalRun = j.run_origin === "external";
     const unresolved = j.status === "UNKNOWN" || Boolean(j.status_uncertain);
+    const cancellationUnconfirmed = ["cancel_requested", "cancel_unconfirmed"].includes(j.restart_state);
     const canReconcile = Boolean(j.reservation_id) && (unresolved || (operatorPinned && live));
+    const versionLabelSuffix = j.version_label ? ` (${esc(j.version_label)})` : "";
     const versionLabel = j.remote_version_after
-      ? `<div class="small faint">${operatorPinned ? "Operator-verified" : "Kaggle"} version ${esc(j.remote_version_after)}</div>`
+      ? `<div class="small faint">${operatorPinned ? "Operator-verified" : "Kaggle"} version ${esc(j.remote_version_after)}${versionLabelSuffix}</div>`
       : "";
-    const latestOnlyBlocked = operatorPinned || unresolved;
+    const restartStateLabels = {
+      cancel_requested: "Restart: cancellation requested",
+      cancel_unconfirmed: "Restart: cancellation not confirmed",
+      queued_for_restart: "Restart: replacement queued",
+      replaced: "Restart: replacement submitted",
+      replacement_uncertain: "Restart: replacement outcome uncertain",
+      failed: "Restart: failed",
+    };
+    const restartStateLine = j.restart_state
+      ? `<div class="small faint" title="${esc(j.restart_error || "")}">${esc(restartStateLabels[j.restart_state] || `Restart: ${j.restart_state}`)}${j.restart_state === "cancel_unconfirmed" && Number.isFinite(Number(j.restart_cancel_attempts)) ? (Number(j.restart_cancel_attempts) > Number(j.restart_cancel_attempt_limit || 3) ? ` · ${esc(j.restart_cancel_attempts)} requests · auto limit ${esc(j.restart_cancel_attempt_limit || 3)}` : ` · cancel attempt ${esc(j.restart_cancel_attempts)}/${esc(j.restart_cancel_attempt_limit || 3)}`) : ""}</div>`
+      : "";
+    const statusObservationLine = j.status_observed_at
+      && String(j.status_observed_version || "") === String(j.remote_version_after || "")
+      ? `<div class="small faint" title="${esc(j.status_poll_error || "")}">Last verified ${j.status_observed_source === "operator" ? "by operator" : j.status_observed_source === "legacy" ? "from stored state" : "by Kaggle"} · ${esc(fmtTime(j.status_observed_at))}${j.status_uncertain ? " · refresh retry pending" : ""}</div>`
+      : "";
+    const exactVersionPinned = (pushAcknowledged || operatorPinned)
+      && /^[1-9][0-9]*$/.test(String(j.remote_version_after || ""));
+    const latestOnlyBlocked = (unresolved && !exactVersionPinned)
+      || (externalRun && Boolean(j.external_run_superseded));
+    const stopActionBlocked = unresolved || operatorPinned || externalRun || cancellationUnconfirmed;
     return `
       <tr>
-        <td>${statusBadge(j.status)}${operatorPinned ? '<div class="small faint">manual version attestation</div>' : ""}${prog}</td>
-        <td><div style="font-weight:600">${esc(j.title || j.kernel_slug)}</div><div class="kid mono small faint" title="${esc(j.kernel_id)}">${esc(j.kernel_id)}</div>${versionLabel}</td>
+        <td>${statusBadge(j.status)}${externalRun ? '<div class="small faint">External · Kaggle.com</div>' : ""}${operatorPinned ? '<div class="small faint">manual version attestation</div>' : ""}${restartStateLine}${statusObservationLine}${prog}</td>
+        <td><div style="font-weight:600">${esc(j.title || j.kernel_slug)}</div><div class="kid mono small faint" title="${esc(j.kernel_id)}">${esc(j.kernel_id)}</div>${externalRun ? '<div class="small faint">Started outside KaggleFleet</div>' : ""}${versionLabel}</td>
         <td class="mono small">@${esc(j.username)}</td>
         <td class="small">${esc(j.accelerator === "None" ? "CPU" : j.accelerator.replace("NvidiaTesla", ""))}</td>
         <td class="num small">${esc(fmtTime(j.started_at || j.created_at))}</td>
@@ -1211,12 +1432,16 @@ function renderJobs() {
         <td><div class="snippet" title="${esc(lastLine)}">${esc(lastLine)}</div></td>
         <td class="right">
           <span class="row-actions">
-            <button class="btn btn-sm" data-job="logs" data-id="${esc(j.id)}" ${latestOnlyBlocked ? 'disabled title="Exact-version logs are not supported by the current CLI"' : ""}>${icon("terminal")}Logs</button>
-            <button class="btn btn-sm btn-ghost" data-job="status" data-id="${esc(j.id)}" title="${latestOnlyBlocked ? "Exact-version status refresh is not supported by the current CLI" : "Check status on Kaggle"}" ${latestOnlyBlocked ? "disabled" : ""}>${icon("refresh")}</button>
-            <button class="btn btn-sm btn-ghost" data-job="download" data-id="${esc(j.id)}" title="Download outputs" ${done && !latestOnlyBlocked ? "" : "disabled"}>${icon("download")}</button>
+            ${kaggleKernelUrl(j.kernel_id)
+              ? `<a class="btn btn-sm btn-ghost" href="${esc(kaggleKernelUrl(j.kernel_id))}" target="_blank" rel="noopener noreferrer" title="Open ${esc(j.kernel_id)} on Kaggle">Kaggle ↗</a>`
+              : `<button class="btn btn-sm btn-ghost" disabled title="Kaggle notebook URL is unavailable because kernel_id is invalid">Kaggle</button>`}
+            <button class="btn btn-sm" data-job="logs" data-id="${esc(j.id)}" ${latestOnlyBlocked ? 'disabled title="This run has no safe version selector"' : ""}>${icon("terminal")}Logs</button>
+            <button class="btn btn-sm btn-ghost" data-job="status" data-id="${esc(j.id)}" title="${latestOnlyBlocked ? "This run has no safe version selector" : exactVersionPinned ? `Check Kaggle version ${esc(j.remote_version_after)}` : "Check status on Kaggle"}" ${latestOnlyBlocked ? "disabled" : ""}>${icon("refresh")}</button>
+            <button class="btn btn-sm btn-ghost" data-job="download" data-id="${esc(j.id)}" title="Download outputs${exactVersionPinned ? ` for version ${esc(j.remote_version_after)}` : ""}" ${done && !latestOnlyBlocked ? "" : "disabled"}>${icon("download")}</button>
             <button class="btn btn-sm btn-ghost" data-job="files" data-id="${esc(j.id)}" title="Browse downloaded outputs" ${j.output_dir ? "" : "disabled"}>${icon("folder")}</button>
-            ${canReconcile ? `<button class="btn btn-sm btn-primary" data-job="reconcile" data-id="${esc(j.id)}">${operatorPinned ? "Update verified status" : "Reconcile"}</button>` : ""}
-            ${["QUEUED", "RUNNING"].includes(j.status) && !latestOnlyBlocked ? `<button class="btn btn-sm btn-ghost btn-danger" data-job="stop" data-id="${esc(j.id)}" title="Stop this run (deletes the kernel on Kaggle)">${icon("stop")}</button>` : ""}
+            ${canReconcile ? `<button class="btn btn-sm btn-primary" data-job="reconcile" data-id="${esc(j.id)}">${pushAcknowledged ? "Verify status" : operatorPinned ? "Update verified status" : "Reconcile"}</button>` : ""}
+            ${j.restart_available === true ? `<button class="btn btn-sm btn-primary" data-job="restart" data-id="${esc(j.id)}" title="${j.restart_state === "cancel_unconfirmed" ? "Re-check this exact version and retry cancellation. A replacement is queued only after Kaggle confirms cancellation." : "Cancel this exact queued version and submit the next version of the same notebook"}">${icon("refresh-cw")}${j.restart_state === "cancel_unconfirmed" ? "Retry cancel" : "Restart"}</button>` : ""}
+            ${["SUBMITTED", "QUEUED", "RUNNING"].includes(j.status) && !stopActionBlocked ? `<button class="btn btn-sm btn-ghost btn-danger" data-job="stop" data-id="${esc(j.id)}" title="Stop this run (deletes the whole kernel on Kaggle)">${icon("stop")}</button>` : ""}
           </span>
         </td>
       </tr>`;
@@ -1231,19 +1456,36 @@ function openReconcile(jobId) {
 
   S.reconcileJobId = job.id;
   $("reconcile-form").reset();
-  $("reconcile-version").value = job.remote_version_source === "operator_attestation"
-    ? (job.remote_version_after || "") : "";
-  $("reconcile-status").value = job.status === "UNKNOWN" ? "RUNNING" : job.status;
+  const pushAcknowledged = job.remote_version_source === "push_ack" && Boolean(job.remote_version_after);
+  const operatorPinned = job.remote_version_source === "operator_attestation";
+  const knownVersion = pushAcknowledged || operatorPinned;
+  const versionInput = $("reconcile-version");
+  versionInput.value = knownVersion ? (job.remote_version_after || "") : "";
+  versionInput.readOnly = knownVersion;
+  $("reconcile-version-label").textContent = pushAcknowledged
+    ? "Kaggle version ID (locked by push acknowledgement)"
+    : "Exact Kaggle version ID";
+  const previousQueuedObservation = String(job.restart_error || "").includes("still reports QUEUED");
+  $("reconcile-status").value = job.status === "UNKNOWN"
+    ? (previousQueuedObservation ? "QUEUED" : "RUNNING")
+    : job.status;
   $("reconcile-note").value = "";
   $("reconcile-ack").checked = false;
+  $("reconcile-callout").textContent = pushAcknowledged
+    ? "This job already has a Kaggle push acknowledgement. The version ID is locked. Verify the current session status for this exact notebook/version in Kaggle; this operation records status only and never resubmits or cancels the run."
+    : "This is a manual evidence record, not a Kaggle lookup. Open the exact kernel on Kaggle, inspect its version history, and enter the version ID and state shown for that exact version. Do not use a newer or unrelated version.";
+  const cancellationStillUnconfirmed = ["cancel_requested", "cancel_unconfirmed"].includes(job.restart_state);
+  $("reconcile-hint").textContent = pushAcknowledged
+    ? `The push acknowledgement and consumed confirmation remain preserved. A terminal status (COMPLETE, ERROR or CANCELLED) releases this job's active accelerator-session reservation; SUBMITTED, QUEUED or RUNNING continues to reserve a session. Only record a status you verified for this exact version.${cancellationStillUnconfirmed ? " The earlier cancellation remains unconfirmed; this does not cancel the run or submit a replacement." : " No run is submitted by this action."}`
+    : operatorPinned
+      ? "This version is pinned by operator evidence. Kaggle CLI status, logs and output commands can target the exact numeric version. A terminal status releases this job's active accelerator-session slot. Kernel deletion stays disabled because Kaggle delete removes the whole kernel, not one version."
+      : "For manually attached versions, automatic status refresh, logs, output download and kernel deletion stay disabled until the version can be queried safely.";
 
-  const parts = String(job.kernel_id || "").split("/");
-  const kernelUrl = parts.length === 2
-    ? `https://www.kaggle.com/code/${encodeURIComponent(parts[0])}/${encodeURIComponent(parts[1])}`
-    : "https://www.kaggle.com/code";
+  const kernelUrl = kaggleKernelUrl(job.kernel_id) || "https://www.kaggle.com/code";
   $("reconcile-target").innerHTML = `
     <div><span class="muted small">Local job</span><strong>${esc(job.id)}</strong></div>
     <div><span class="muted small">Exact kernel target</span><strong class="mono">${esc(job.kernel_id)}</strong></div>
+    <div>${pushAcknowledged ? `<span class="muted small">Push-acknowledged version</span><strong>${esc(job.remote_version_after)}</strong>` : ""}</div>
     <div><a href="${esc(kernelUrl)}" target="_blank" rel="noopener noreferrer">Open this Kaggle kernel</a></div>
   `;
   openModal("reconcile-modal");
@@ -1263,7 +1505,8 @@ async function submitReconciliation(ev) {
       {
         method: "POST",
         body: {
-          resolution: "submitted",
+          resolution: job.remote_version_source === "push_ack"
+            ? "acknowledged_status" : "submitted",
           acknowledgement: "I_VERIFIED_THIS_EXACT_KERNEL_VERSION_ON_KAGGLE",
           remote_version_id: $("reconcile-version").value.trim(),
           observed_status: $("reconcile-status").value,
@@ -1286,6 +1529,24 @@ async function jobAction(action, id, btn) {
   if (action === "reconcile") return openReconcile(id);
   if (action === "logs") return openLogs(id);
   if (action === "files") return openFiles(id);
+  if (action === "download") return openRemoteOutputs(id);
+  if (action === "restart") {
+    const restartJob = S.jobs.find((j) => j.id === id);
+    if (!restartJob || restartJob.restart_available !== true) return;
+    const retryingUnconfirmed = restartJob.restart_state === "cancel_unconfirmed";
+    const confirmed = window.confirm(retryingUnconfirmed
+      ? `Retry cancellation for ${restartJob.username}/${restartJob.kernel_slug}?\n\n` +
+        `KaggleFleet will first re-check that the latest version is still version ` +
+        `${restartJob.remote_version_after} and still QUEUED. It will then send one more ` +
+        `cancellation request for that exact version. No replacement is submitted unless ` +
+        `Kaggle explicitly acknowledges cancellation. This does not delete the notebook.`
+      : `Restart ${restartJob.username}/${restartJob.kernel_slug}?\n\n` +
+        `Kaggle will be asked to cancel only queued version ${restartJob.remote_version_after}. ` +
+        `After Kaggle confirms cancellation, KaggleFleet will submit the next version using ` +
+        `the same account and notebook. The existing Job record and history will be retained.`
+    );
+    if (!confirmed) return;
+  }
   let stopJob = null;
   if (action === "stop") {
     stopJob = S.jobs.find((j) => j.id === id);
@@ -1307,13 +1568,14 @@ async function jobAction(action, id, btn) {
         toast(`Stopped: ${d.kernel_deleted} deleted on Kaggle` + (d.saved_outputs && d.saved_outputs.output_dir ? ` (outputs saved to ${d.saved_outputs.output_dir})` : ""), "success");
         (d.warnings || []).forEach((w) => toast(w, "info"));
       }
+    } else if (action === "restart") {
+      const d = await api(`/api/runs/${encodeURIComponent(id)}/restart`, {
+        method: "POST", body: { confirm: true },
+      });
+      toast(d.message || "Kaggle cancellation requested; waiting for confirmation.", "success");
     } else if (action === "status") {
       const d = await api(`/api/runs/${encodeURIComponent(id)}?refresh=true`);
       toast(`${d.job.kernel_slug}: ${d.job.status.toLowerCase()}`, "info");
-    } else if (action === "download") {
-      toast("Downloading outputs…", "info");
-      const d = await api(`/api/runs/${encodeURIComponent(id)}/download`, { method: "POST" });
-      toast("Saved to " + d.output_dir, "success");
     }
   } catch (e) {
     toast(e.message, "error");
@@ -1325,15 +1587,25 @@ async function jobAction(action, id, btn) {
 
 // Kaggle status is only fetched for jobs still in flight, and less often than
 // the local list, to stay well clear of API rate limits.
-async function refreshLiveStatuses() {
+async function refreshLiveStatuses({ reload = true } = {}) {
   const live = S.jobs.filter((j) =>
     ACTIVE_STATES.includes(j.status)
     && j.status !== "UNKNOWN"
     && !j.status_uncertain
     && j.remote_version_source !== "operator_attestation"
   ).slice(0, 6);
-  await Promise.all(live.map((j) => api(`/api/runs/${encodeURIComponent(j.id)}`).catch(() => null)));
-  if (live.length) { loadJobs(); loadAccounts(); }
+
+  await Promise.all(
+    live.map((j) =>
+      api(`/api/runs/${encodeURIComponent(j.id)}`).catch(() => null)
+    )
+  );
+
+  if (live.length && reload) {
+    loadJobs();
+    loadAccounts();
+  }
+  return live.length;
 }
 
 function jobById(id) { return S.jobs.find((j) => j.id === id); }
@@ -1346,7 +1618,11 @@ async function openLogs(id) {
   $("log-content").textContent = "Fetching logs from Kaggle…";
   renderProgress(null);
   openModal("logs-modal");
-  if (job && ACTIVE_STATES.includes(job.status) && $("log-follow").checked && window.EventSource) {
+  // External runs can use Kaggle's --follow stream too; the server guards
+  // every stream against a newer lastRunTime before forwarding log chunks.
+  $("log-follow").disabled = false;
+  if (job && ACTIVE_STATES.includes(job.status)
+      && $("log-follow").checked && window.EventSource) {
     startLogStream(id);
   } else {
     await refreshLogs();
@@ -1433,8 +1709,208 @@ function toggleLive() {
   const id = S.logJobId;
   if (!id) return;
   const job = jobById(id);
-  if ($("log-follow").checked && job && ACTIVE_STATES.includes(job.status) && window.EventSource) startLogStream(id);
-  else { stopLogStream(); $("log-time").textContent = "Live view off"; }
+  if ($("log-follow").checked && job && ACTIVE_STATES.includes(job.status) && window.EventSource) {
+    startLogStream(id);
+  } else {
+    stopLogStream();
+    $("log-time").textContent = "Live view off";
+  }
+}
+
+// ----------------------------------------------------- remote Kaggle outputs
+function renderRemoteOutputsListing(listing, jobId) {
+  if (S.remoteOutputsJobId !== jobId) return;
+  S.remoteOutputsVersion = listing.remote_version;
+  S.remoteOutputsDestination = listing.destination_directory || "";
+  $("remote-outputs-version-input").value = listing.remote_version || "";
+  $("remote-outputs-version-fallback").classList.add("hidden");
+  $("remote-outputs-meta").textContent =
+    `Kaggle version ${listing.remote_version} · ${listing.outputs.length} output file(s)`;
+  const destinationInput = $("remote-outputs-destination");
+  if (!destinationInput.value.trim()) {
+    destinationInput.value = S.remoteOutputsDestination || "";
+  }
+  $("remote-outputs-location").textContent =
+    `Save location: ${destinationInput.value || S.remoteOutputsDestination || "enter a destination directory"}`;
+  if (!listing.outputs.length) {
+    $("remote-outputs-list").innerHTML = `<p class="muted" style="padding:10px">${esc(listing.listing_error || "No output files were returned.")}</p>`;
+    return;
+  }
+  $("remote-outputs-list").innerHTML = listing.outputs.map((item) => {
+    const downloadable = Boolean(item.is_downloadable && !item.is_checkpoint);
+    const label = item.is_checkpoint ? "Checkpoint — excluded" :
+      item.is_zip ? "ZIP archive" : "Individual file";
+    const size = Number.isFinite(item.size_bytes) ? fmtSize(item.size_bytes) : "size unknown";
+    return `
+      <label class="remote-output-item ${downloadable ? "" : "disabled"}"
+        title="${downloadable ? "Select this file from the exact Kaggle version" : esc(label)}">
+        <input type="checkbox" data-output-select="${downloadable ? esc(item.name) : ""}"
+          ${downloadable ? "" : "disabled"}>
+        ${icon("file")}
+        <span class="fname">${esc(item.name)}</span>
+        <span class="fsize">${esc(size)} · ${esc(label)}</span>
+      </label>`;
+  }).join("");
+  if (listing.note) {
+    $("remote-outputs-meta").textContent += ` · ${listing.note}`;
+  }
+  if (!listing.outputs.some((item) => item.is_downloadable && !item.is_checkpoint)) {
+    $("remote-outputs-list").insertAdjacentHTML(
+      "afterbegin",
+      `<p class="muted" style="padding:10px">No downloadable regular output files were found.</p>`
+    );
+  }
+}
+
+async function openRemoteOutputs(id) {
+  S.remoteOutputsJobId = id;
+  S.remoteOutputsVersion = null;
+  S.remoteOutputsDestination = null;
+  const job = jobById(id);
+  $("remote-outputs-job").textContent = job ? job.kernel_id : id;
+  $("remote-outputs-meta").textContent = "Loading the exact Kaggle version…";
+  $("remote-outputs-list").innerHTML = `<p class="muted" style="padding:10px">Loading output files…</p>`;
+  $("remote-outputs-location").textContent = "";
+  $("remote-outputs-destination").value = "";
+  $("remote-outputs-version-input").value = job?.remote_version_after || job?.output_version_selected || "";
+  $("remote-outputs-version-fallback").classList.add("hidden");
+  $("remote-download-progress").classList.add("hidden");
+  S.remoteDownloadTaskId = null;
+  openModal("remote-outputs-modal");
+  try {
+    const listing = await api(`/api/runs/${encodeURIComponent(id)}/outputs`);
+    renderRemoteOutputsListing(listing, id);
+  } catch (error) {
+    if (S.remoteOutputsJobId !== id) return;
+    $("remote-outputs-meta").textContent = error.message;
+    $("remote-outputs-list").innerHTML = `<p class="muted" style="padding:10px">${esc(error.message)}</p>`;
+    if (/exact Kaggle version is not recorded/i.test(error.message)) {
+      $("remote-outputs-version-fallback").classList.remove("hidden");
+      $("remote-outputs-location").textContent =
+        "This older run has no recorded push version. Open the run on Kaggle and enter its exact version number; KaggleFleet will not guess the latest version.";
+    }
+  }
+}
+
+async function loadRemoteOutputsVersion(button) {
+  const id = S.remoteOutputsJobId;
+  const version = $("remote-outputs-version-input").value.trim();
+  if (!id) return;
+  if (!/^[1-9][0-9]*$/.test(version)) {
+    return toast("Enter a positive exact Kaggle version number.", "error");
+  }
+  if (button) button.disabled = true;
+  try {
+    const listing = await api(
+      `/api/runs/${encodeURIComponent(id)}/outputs?version=${encodeURIComponent(version)}`
+    );
+    renderRemoteOutputsListing(listing, id);
+  } catch (error) {
+    $("remote-outputs-meta").textContent = error.message;
+    $("remote-outputs-list").innerHTML = `<p class="muted" style="padding:10px">${esc(error.message)}</p>`;
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+function renderRemoteDownloadProgress(task) {
+  const box = $("remote-download-progress");
+  box.classList.remove("hidden");
+  const total = Number(task.total_bytes);
+  const done = Number(task.downloaded_bytes || 0);
+  const percent = Number.isFinite(Number(task.percent))
+    ? Math.max(0, Math.min(100, Number(task.percent))) : null;
+  const terminal = ["complete", "partial", "failed"].includes(task.status);
+  $("remote-download-status").textContent = terminal
+    ? (task.status === "complete" ? "Download complete" : task.status === "partial" ? "Download partially complete" : "Download failed")
+    : `${task.current_file || "Preparing files"} · ${task.file_index || 0}/${task.files_total || 0}`;
+  $("remote-download-percent").textContent = percent === null ? "Progress unavailable" : `${percent.toFixed(1)}%`;
+  $("remote-download-meter").style.width = `${percent === null ? 0 : percent}%`;
+  const byteText = total > 0 ? `${fmtSize(done)} / ${fmtSize(total)}` : `${fmtSize(done)} downloaded`;
+  $("remote-download-detail").textContent = `${byteText}${task.error ? ` · ${task.error}` : ""}`;
+  if (task.result) {
+    const result = task.result;
+    const failed = result.failed_files || [];
+    const downloaded = result.downloaded_files || [];
+    $("remote-outputs-location").textContent = `${downloaded.length} file(s) downloaded to ${result.destination_directory || "the selected folder"}${failed.length ? `. Failed: ${failed.map((item) => `${item.name}: ${item.error || item.status}`).join("; ")}` : ""}`;
+  }
+}
+
+async function pollRemoteDownloadTask(taskId) {
+  try {
+    const response = await api(`/api/downloads/${encodeURIComponent(taskId)}`);
+    const task = response.task;
+    if (S.remoteDownloadTaskId !== taskId) return;
+    renderRemoteDownloadProgress(task);
+    if (["complete", "partial", "failed"].includes(task.status)) {
+      const ok = task.status === "complete";
+      toast(ok ? "Output download complete" : "Output download finished with errors", ok ? "success" : "info");
+      return;
+    }
+    window.setTimeout(() => pollRemoteDownloadTask(taskId), 500);
+  } catch (error) {
+    if (S.remoteDownloadTaskId === taskId) {
+      $("remote-download-status").textContent = "Could not read download progress";
+      $("remote-download-detail").textContent = error.message;
+    }
+  }
+}
+
+async function downloadRemoteZips(button) {
+  const id = S.remoteOutputsJobId;
+  const version = S.remoteOutputsVersion;
+  const destination = $("remote-outputs-destination").value.trim();
+  const names = Array.from(
+    document.querySelectorAll("#remote-outputs-list input[data-output-select]:checked")
+  ).map((input) => input.dataset.outputSelect).filter(Boolean);
+
+  if (!id || !version) return;
+  if (!names.length) return toast("Select at least one output file.", "error");
+  if (!destination) return toast("Enter a destination folder under KaggleFleet outputs.", "error");
+
+  if (button) button.disabled = true;
+  $("remote-download-progress").classList.remove("hidden");
+  $("remote-download-status").textContent = "Starting download…";
+  $("remote-download-percent").textContent = "—";
+  $("remote-download-meter").style.width = "0%";
+  $("remote-download-detail").textContent = "The server will download the selected files in the background.";
+  try {
+    const response = await api(`/api/runs/${encodeURIComponent(id)}/download`, {
+      method: "POST",
+      body: { files: names, destination, version },
+    });
+    const task = response.task;
+    S.remoteDownloadTaskId = task.id;
+    renderRemoteDownloadProgress(task);
+    pollRemoteDownloadTask(task.id);
+  } catch (error) {
+    $("remote-download-status").textContent = "Could not start download";
+    $("remote-download-detail").textContent = error.message;
+    toast(error.message, "error");
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+async function downloadRemoteZip(name, button) {
+  const id = S.remoteOutputsJobId;
+  const version = S.remoteOutputsVersion;
+  if (!id || !version || !name) return;
+  if (button) button.disabled = true;
+  try {
+    const result = await api(`/api/runs/${encodeURIComponent(id)}/download-zip`, {
+      method: "POST",
+      body: { zip: name, version },
+    });
+    const record = result.record || {};
+    const localPath = record.local_file_path || name;
+    toast(`Downloaded ${name} to ${localPath}`, "success");
+    $("remote-outputs-location").textContent = `Saved: ${localPath}`;
+  } catch (error) {
+    toast(error.message, "error");
+  } finally {
+    if (button) button.disabled = false;
+  }
 }
 
 // ------------------------------------------------------------ artifact browser
@@ -1572,8 +2048,10 @@ function renderQueue() {
   };
   body.innerHTML = S.queue.map((it) => {
     const pending = it.state === "PENDING";
-    const nb = (it.notebook || "").split(/[\\/]/).pop();
-    const chain = it.max_chains > 1 ? ` <span class="badge">chunk ${it.chain_index}/${it.max_chains}</span>` : "";
+    const nb = it.long_run_guard ? "Long-Run limit guard" : (it.notebook || "").split(/[\\/]/).pop();
+    const chain = it.long_run_guard
+      ? ` <span class="badge">final manifest check · no Kaggle run</span>`
+      : (it.max_chains > 1 ? ` <span class="badge">chunk ${it.chain_index}/${it.max_chains}</span>` : "");
     const group = it.stage ? `<div class="small faint">stage ${esc(it.stage)}</div>` : it.group ? `<div class="small faint mono">${esc(it.group)}</div>` : "";
     const job = it.job_id ? `${statusBadge(it.job_status)} <span class="small">@${esc(it.job_username || "")}</span>` : "—";
     return `
@@ -1581,14 +2059,14 @@ function renderQueue() {
         <td><span class="badge ${QUEUE_BADGE[it.state] || ""}">${esc(it.state.toLowerCase())}</span></td>
         <td><div style="font-weight:600">${esc(nb)}${chain}</div>${group}<div class="mono small faint">${esc(it.id)}</div></td>
         <td class="mono small">${esc(accName(it.account || (it.options && it.options.account_id)))}</td>
-        <td>${pending ? `<span class="prio">
+        <td>${pending && !it.long_run_guard ? `<span class="prio">
               <button class="btn btn-sm btn-ghost" data-q="up" data-id="${esc(it.id)}" title="Raise priority">${icon("up")}</button>
               <span class="prio-val">${esc(it.priority)}</span>
               <button class="btn btn-sm btn-ghost" data-q="down" data-id="${esc(it.id)}" title="Lower priority">${icon("down")}</button>
             </span>` : `<span class="prio-val">${esc(it.priority)}</span>`}</td>
         <td><div class="snippet small" title="${esc(it.last_error || "")}">${esc(it.last_error || (it.depends_on || []).join(", ") || "—")}</div></td>
         <td>${job}</td>
-        <td class="right">${pending ? `<button class="btn btn-sm btn-ghost btn-danger" data-q="cancel" data-id="${esc(it.id)}">${icon("x")}Cancel</button>` : ""}</td>
+        <td class="right">${pending && !it.long_run_guard ? `<button class="btn btn-sm btn-ghost btn-danger" data-q="cancel" data-id="${esc(it.id)}">${icon("x")}Cancel</button>` : ""}</td>
       </tr>`;
   }).join("");
 }
@@ -1679,7 +2157,7 @@ function refreshAll() {
   loadStatus();
   loadAccounts();
   loadNotebooks();
-  loadJobs();
+  loadJobs({ refreshStatuses: S.tab === "jobs" });
 }
 
 document.addEventListener("click", (ev) => {
@@ -1697,6 +2175,7 @@ document.addEventListener("click", (ev) => {
   if (t.hasAttribute("data-close")) return closeModal(t.closest(".modal-bg").id);
   if (t.dataset.acc) return accountAction(t.dataset.acc, t.dataset.id, t);
   if (t.dataset.job) return jobAction(t.dataset.job, t.dataset.id, t);
+  if (t.dataset.outputZip) return downloadRemoteZip(t.dataset.outputZip, t);
   if (t.dataset.q) return queueAction(t.dataset.q, t.dataset.id, t);
   if (t.dataset.pl) return togglePipeline(t.dataset.pl);
   if (t.dataset.file) return previewFile(t.dataset.file);
@@ -1705,9 +2184,12 @@ document.addEventListener("click", (ev) => {
   if (t.dataset.nb) return selectNotebook(t.dataset.nb);
   if (t.dataset.auth) return setManualAuth(t.dataset.auth);
   switch (t.dataset.action) {
+    case "remote-outputs-load-version": return loadRemoteOutputsVersion(t);
+    case "remote-outputs-download-selected": return downloadRemoteZips(t);
     case "import": return importCredentials();
     case "rescan": return loadNotebooks();
-    case "reload-jobs": return loadJobs();
+    case "set-notebooks-dir": return setNotebooksDirectory();
+    case "reload-jobs": return loadJobs({ refreshStatuses: true });
     case "reload-queue": return loadQueue();
     case "watchdog-check": return watchdogCheck(t).then(() => S.tab === "settings" && loadSettings());
     case "clear-queue": return clearQueue();
@@ -1739,10 +2221,13 @@ document.addEventListener("DOMContentLoaded", () => {
   $("launch-form").addEventListener("submit", submitLaunch);
   $("reconcile-form").addEventListener("submit", submitReconciliation);
   $("f-notebook").addEventListener("change", (e) => selectNotebook(e.target.value));
+  $("f-title").addEventListener("input", updateKernelSlugFromTitle);
   $("f-account").addEventListener("change", updateAccountHint);
   $("f-accel").addEventListener("change", (e) =>
     $("p100-note").classList.toggle("hidden", e.target.value !== "NvidiaTeslaP100"));
-  $("jobs-filter").addEventListener("change", loadJobs);
+  $("jobs-filter").addEventListener("change", () => loadJobs({ refreshStatuses: true }));
+  $("jobs-status-filter").addEventListener("change", () => loadJobs({ refreshStatuses: true }));
+  $("nb-search").addEventListener("input", renderNotebooks);
   $("queue-all").addEventListener("change", loadQueue);
   $("edit-form").addEventListener("submit", submitEdit);
   $("watchdog-form").addEventListener("submit", saveWatchdog);

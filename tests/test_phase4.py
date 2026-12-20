@@ -10,15 +10,16 @@ import io
 import json
 import os
 import stat
+import time
 import urllib.error
 import urllib.request
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from kaggle_fleet import cli, config
-from kaggle_fleet.models import JobStatus, QueueState
+from kaggle_fleet.models import JobStatus, QueueState, RunOptions
 from kaggle_fleet.run_reports import (
     UnsafePathError,
     build_compare_report,
@@ -33,6 +34,7 @@ from kaggle_fleet.run_reports import (
 )
 from kaggle_fleet.server.api_handlers import ApiDispatcher, RawResponse
 from kaggle_fleet.server.http_server import KaggleFleetServer
+from kaggle_fleet.output_manager import OutputError, RemoteOutput, ZipOutputManager
 from kaggle_fleet.watchdog import OpsWatchdog, classify_probe
 from kaggle_fleet.worker import FleetWorker
 
@@ -76,6 +78,89 @@ class Phase4Base(Phase2Base):
                 redirect_stdout(buf):
             code = cli.main([*argv, "--json"])
         return code, json.loads(buf.getvalue())
+
+
+class TestKaggleQuotaCache(Phase4Base):
+    @staticmethod
+    def quota_proc(gpu_used="24.17h", gpu_remaining="5.83h"):
+        payload = json.dumps([
+            {
+                "resource": "GPU",
+                "used": gpu_used,
+                "remaining": gpu_remaining,
+                "total": "30.00h",
+                "refreshAt": "2026-12-05T00:00:00+00:00",
+            },
+            {
+                "resource": "TPU",
+                "used": "0.00h",
+                "remaining": "20.00h",
+                "total": "20.00h",
+                "refreshAt": "2026-12-05T00:00:00+00:00",
+            },
+        ])
+        return MagicMock(returncode=0, stdout=payload, stderr="")
+
+    def test_actual_quota_is_cached_per_account(self):
+        alice_proc = self.quota_proc("24.17h", "5.83h")
+        bob_proc = self.quota_proc("7.50h", "22.50h")
+
+        with patch.object(
+            self.mgr, "run_kaggle", side_effect=[alice_proc, bob_proc]
+        ) as run:
+            alice_first = self.mgr.get_actual_quota(self.alice.id)
+            alice_cached = self.mgr.get_actual_quota(self.alice.id)
+            bob_first = self.mgr.get_actual_quota(self.bob.id)
+
+        self.assertEqual(alice_first["status"], "fresh")
+        self.assertEqual(alice_cached["status"], "fresh")
+        self.assertEqual(bob_first["status"], "fresh")
+        self.assertEqual(
+            alice_first["resources"]["GPU"]["used_hours"], 24.17
+        )
+        self.assertEqual(
+            bob_first["resources"]["GPU"]["used_hours"], 7.5
+        )
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(
+            run.call_args_list[0].args[1],
+            ["quota", "--format", "json"],
+        )
+        self.assertEqual(
+            run.call_args_list[1].args[1],
+            ["quota", "--format", "json"],
+        )
+
+    def test_failed_refresh_preserves_last_successful_snapshot_as_stale(self):
+        good = self.quota_proc()
+        failed = MagicMock(returncode=1, stdout="", stderr="temporary error")
+
+        with patch.object(
+            self.mgr, "run_kaggle", side_effect=[good, failed]
+        ):
+            fresh = self.mgr.get_actual_quota(self.alice.id)
+            stale = self.mgr.get_actual_quota(
+                self.alice.id, force_refresh=True
+            )
+
+        self.assertEqual(fresh["status"], "fresh")
+        self.assertEqual(stale["status"], "stale")
+        self.assertEqual(stale["fetched_at"], fresh["fetched_at"])
+        self.assertEqual(
+            stale["resources"]["GPU"]["used_hours"], 24.17
+        )
+        self.assertIsNotNone(stale["error"])
+
+    def test_invalid_quota_response_is_not_replaced_with_fleet_estimate(self):
+        invalid = MagicMock(
+            returncode=0, stdout='{"not": "a quota list"}', stderr=""
+        )
+        with patch.object(self.mgr, "run_kaggle", return_value=invalid):
+            result = self.mgr.get_actual_quota(self.alice.id)
+
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["resources"], {})
+        self.assertIsNotNone(result["error"])
 
 
 # -- progress parsing ------------------------------------------------------------
@@ -137,6 +222,72 @@ class TestOutputAccess(Phase4Base):
         self.assertEqual(preview_file(root / "notes.txt")["text"], "<b>not html</b>")
         (root / "blob.bin").write_bytes(b"\x00\x01\x02")
         self.assertEqual(preview_file(root / "blob.bin")["kind"], "binary")
+
+    def test_failed_individual_download_does_not_report_100_percent(self):
+        job = self.finished_job("failed-individual-download")
+        job.remote_version_after = "7"
+        job.remote_version_source = "push_ack"
+        self.runner.save_job(job)
+
+        class FailingOutputAdapter:
+            def list_outputs(self, _job, _version):
+                return [RemoteOutput("metrics.json", 12)]
+
+            def download_output_file(self, *_args, **_kwargs):
+                raise OSError("simulated transfer failure")
+
+        manager = ZipOutputManager(self.runner, self.storage, FailingOutputAdapter())
+        destination = self.tmp / "failed-selected-files"
+        destination.mkdir()
+        events = []
+        result = manager.download_files(
+            job.id, ["metrics.json"], destination,
+            version="7", progress_callback=events.append,
+        )
+
+        self.assertFalse(result["success"])
+        failed_event = next(event for event in events if event.get("stage") == "file_failed")
+        self.assertIsNone(failed_event["percent"])
+        self.assertIsNone(failed_event["downloaded_bytes"])
+
+    def test_individual_non_zip_outputs_download_with_real_progress_callback(self):
+        job = self.finished_job("individual-download")
+        job.remote_version_after = "7"
+        job.remote_version_source = "push_ack"
+        self.runner.save_job(job)
+
+        class FakeOutputAdapter:
+            def list_outputs(self, _job, _version):
+                return [
+                    RemoteOutput("metrics.json", 12),
+                    RemoteOutput("history.csv", 18),
+                    RemoteOutput("model.pt", 99),
+                ]
+
+            def download_output_file(self, _job, _version, name, destination,
+                                     *, progress_callback=None):
+                payload = b"metrics-data" if name == "metrics.json" else b"history-data-12345"
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(payload)
+                if progress_callback:
+                    progress_callback(len(payload), len(payload))
+                return destination
+
+        manager = ZipOutputManager(self.runner, self.storage, FakeOutputAdapter())
+        destination = self.tmp / "selected-files"
+        destination.mkdir()
+        events = []
+        result = manager.download_files(
+            job.id, ["metrics.json", "history.csv"], destination,
+            version="7", progress_callback=events.append,
+        )
+        self.assertTrue(result["success"], result)
+        self.assertEqual(set(result["downloaded_files"]), {"metrics.json", "history.csv"})
+        self.assertEqual((destination / "metrics.json").read_bytes(), b"metrics-data")
+        self.assertTrue(any(event.get("downloaded_bytes", 0) > 0 for event in events))
+        self.assertTrue(any(event.get("stage") == "file_complete" for event in events))
+        with self.assertRaisesRegex(OutputError, "Checkpoint"):
+            manager.download_files(job.id, ["model.pt"], destination, version="7")
 
 
 # -- run reports ---------------------------------------------------------------------
@@ -253,9 +404,20 @@ class TestWatchdog(Phase4Base):
     def test_classify(self):
         self.assertEqual(classify_probe(0, ""), "valid")
         self.assertEqual(classify_probe(1, "401 Client Error: Unauthorized for url"), "invalid")
+        self.assertEqual(classify_probe(1, "403 Client Error: Forbidden for url"), "unknown")
         self.assertEqual(classify_probe(1, "invalid_grant: refresh token expired"), "invalid")
         self.assertEqual(classify_probe(1, "Max retries exceeded (Connection refused)"), "unknown")
         self.assertEqual(classify_probe(1, "429 Too Many Requests"), "unknown")
+        self.assertEqual(
+            classify_probe(1, "Authentication required to call the Kaggle API; run kaggle auth login"),
+            "unknown",
+        )
+        self.assertEqual(
+            classify_probe(1, "Save the token to ~/.kaggle/access_token"), "unknown",
+        )
+        self.assertEqual(
+            classify_probe(1, "No credentials were found; please authenticate"), "unknown",
+        )
         self.assertEqual(classify_probe(1, "something odd"), "unknown")
 
     def test_invalid_sign_in_marks_account_and_alerts_once(self):
@@ -286,6 +448,19 @@ class TestWatchdog(Phase4Base):
         with patch.object(self.mgr, "run_kaggle", side_effect=OSError("boom")):
             self.assertEqual(self.wd.probe(self.alice)[0], "unknown")
 
+
+    def test_generic_auth_setup_message_never_marks_invalid_or_alerts(self):
+        output = (
+            "Authentication required to call the Kaggle API. "
+            "Save the token to ~/.kaggle/access_token."
+        )
+        with patch.object(self.mgr, "run_kaggle", return_value=_proc(1, err=output)):
+            results = self.wd.check_accounts(force=True)
+        self.assertEqual({r["result"] for r in results}, {"unknown"})
+        self.assertEqual(self.mgr.get_account("alice").status, "valid")
+        self.assertEqual(self.mgr.get_account("bob").status, "valid")
+        self.assertEqual(self.events("TOKEN_INVALID"), [])
+
     def test_interval_and_settings(self):
         with patch.object(self.mgr, "run_kaggle", return_value=_proc(0)) as rk:
             self.assertEqual(len(self.wd.check_accounts()), 2)
@@ -305,23 +480,104 @@ class TestWatchdog(Phase4Base):
         self.assertEqual(mode, 0o600)
         self.assertNotIn("k1", self.wd.path.read_text())
 
-    def test_digest_once_per_quota_week(self):
-        from datetime import datetime, timezone
-        _, reset = config.quota_window(datetime.now(timezone.utc))
+    def test_digest_once_per_quota_week_uses_actual_kaggle_quota(self):
+        from datetime import datetime, UTC
+
+        _, reset = config.quota_window(datetime.now(UTC))
+        # Fleet job estimates deliberately differ from the actual Kaggle quota.
         self.add_job(self.alice, status=JobStatus.COMPLETE, hours=3, runtime=3 * 3600)
-        used = self.runner.gpu_usage_by_account()[self.alice.id]["gpu_hours"]
-        early, due = reset - timedelta(hours=30), reset - timedelta(hours=2)
-        self.assertFalse(self.wd.digest_due(early))
-        self.assertTrue(self.wd.digest_due(due))
-        result = self.wd.send_digest(due)
+        snapshots = {
+            self.alice.id: {
+                "source": "kaggle", "status": "fresh", "fetched_at": "2026-12-04T00:00:00+00:00",
+                "resources": {"GPU": {
+                    "used_hours": 24.17, "remaining_hours": 5.83, "total_hours": 30.0,
+                    "refresh_at": "2026-12-05T00:00:00+00:00",
+                }}, "error": None,
+            },
+            self.bob.id: {
+                "source": "kaggle", "status": "fresh", "fetched_at": "2026-12-04T00:00:00+00:00",
+                "resources": {"GPU": {
+                    "used_hours": 7.5, "remaining_hours": 22.5, "total_hours": 30.0,
+                    "refresh_at": "2026-12-05T00:00:00+00:00",
+                }}, "error": None,
+            },
+        }
+        with patch.object(
+            self.mgr, "get_actual_quota", side_effect=lambda account_id: snapshots[account_id]
+        ) as actual_quota:
+            early, due = reset - timedelta(hours=30), reset - timedelta(hours=2)
+            self.assertFalse(self.wd.digest_due(early))
+            self.assertTrue(self.wd.digest_due(due))
+            result = self.wd.send_digest(due)
+
         self.assertTrue(result["sent"])
+        self.assertTrue(result["actual_quota_complete"])
+        self.assertEqual(result["available_accounts"], 2)
+        self.assertEqual(result["gpu_hours"], 31.7)
+        self.assertEqual(result["gpu_hours_left"], 28.3)
+        self.assertEqual(result["gpu_quota_hours"], 60.0)
+        self.assertEqual(actual_quota.call_count, 2)
         msg = self.events("QUOTA_DIGEST")[0].message
-        self.assertIn(f"@alice: {30 - used:.1f} h left", msg)
-        self.assertIn("@bob: 30.0 h left", msg)
+        self.assertIn("Actual Kaggle quota: 31.7 h used, 28.3 h remaining of 60.0 h", msg)
+        self.assertIn("@alice: 5.8 h left (24.2 used / 30.0 total)", msg)
+        self.assertIn("@bob: 22.5 h left (7.5 used / 30.0 total)", msg)
+        self.assertNotIn("estimated from runs launched through KaggleFleet", msg)
         self.assertFalse(self.wd.digest_due(due + timedelta(minutes=30)))
         self.assertEqual(self.wd.send_digest(due + timedelta(minutes=30))["sent"], False)
         self.assertTrue(self.wd.status(due)["digest"]["sent_this_week"])
         self.assertTrue(self.wd.digest_due(due + timedelta(days=7)))     # next week again
+
+    def test_digest_marks_unavailable_accounts_and_does_not_substitute_estimates(self):
+        self.add_job(self.alice, status=JobStatus.COMPLETE, hours=3, runtime=3 * 3600)
+        snapshots = {
+            self.alice.id: {
+                "source": "kaggle", "status": "fresh", "fetched_at": "2026-12-04T00:00:00+00:00",
+                "resources": {"GPU": {
+                    "used_hours": 24.17, "remaining_hours": 5.83, "total_hours": 30.0,
+                    "refresh_at": "2026-12-05T00:00:00+00:00",
+                }}, "error": None,
+            },
+            self.bob.id: {
+                "source": "kaggle", "status": "unavailable", "fetched_at": None,
+                "resources": {}, "error": "Kaggle quota is currently unavailable.",
+            },
+        }
+        with patch.object(
+            self.mgr, "get_actual_quota", side_effect=lambda account_id: snapshots[account_id]
+        ):
+            digest = self.wd.build_digest()
+
+        self.assertFalse(digest["actual_quota_complete"])
+        self.assertEqual(digest["available_accounts"], 1)
+        self.assertEqual(digest["total_accounts"], 2)
+        self.assertEqual(digest["gpu_hours"], 24.2)
+        self.assertIn("for 1/2 account(s)", digest["message"])
+        self.assertIn("@bob: quota unavailable (unavailable)", digest["message"])
+        self.assertIn("totals are incomplete", digest["message"])
+        self.assertNotIn("3.0 used", digest["message"])
+
+    def test_digest_labels_stale_kaggle_quota_snapshots(self):
+        snapshots = {
+            self.alice.id: {
+                "source": "kaggle", "status": "stale", "fetched_at": "2026-12-03T00:00:00+00:00",
+                "resources": {"GPU": {
+                    "used_hours": 24.17, "remaining_hours": 5.83, "total_hours": 30.0,
+                }}, "error": "refresh failed",
+            },
+            self.bob.id: {
+                "source": "kaggle", "status": "stale", "fetched_at": "2026-12-03T00:00:00+00:00",
+                "resources": {"GPU": {
+                    "used_hours": 7.5, "remaining_hours": 22.5, "total_hours": 30.0,
+                }}, "error": "refresh failed",
+            },
+        }
+        with patch.object(
+            self.mgr, "get_actual_quota", side_effect=lambda account_id: snapshots[account_id]
+        ):
+            digest = self.wd.build_digest()
+
+        self.assertTrue(digest["actual_quota_complete"])
+        self.assertIn("stale Kaggle snapshot", digest["message"])
 
     def test_digest_without_notifier(self):
         self.runner.notifier = None
@@ -352,7 +608,8 @@ class TestWatchdog(Phase4Base):
         code, data = self.cli_json("watchdog", "digest")
         self.assertEqual(code, 0)
         self.assertFalse(data["sent"])
-        self.assertIn("Unused this week", data["message"])
+        self.assertIn("Actual Kaggle GPU quota is unavailable", data["message"])
+        self.assertIn("no fleet estimate was substituted", data["message"])
         code, data = self.cli_json("watchdog", "config")
         self.assertEqual(code, 1)
 
@@ -409,6 +666,67 @@ class TestPanelApi(Phase4Base):
         super().setUp()
         self.api = ApiDispatcher(self.mgr, self.runner.notebook_manager, self.runner, self.storage)
 
+    def test_accounts_api_exposes_actual_quota_separately_from_fleet_usage(self):
+        actual = {
+            "source": "kaggle",
+            "status": "fresh",
+            "fetched_at": "2026-12-02T09:00:00+00:00",
+            "resources": {
+                "GPU": {
+                    "used_hours": 24.17,
+                    "remaining_hours": 5.83,
+                    "total_hours": 30.0,
+                    "refresh_at": "2026-12-05T00:00:00+00:00",
+                }
+            },
+            "error": None,
+        }
+        fleet_usage = {
+            self.alice.id: {
+                "gpu_hours": 2.5,
+                "tpu_hours": 0.0,
+                "active_jobs": 3,
+            }
+        }
+
+        with patch.object(
+            self.mgr, "get_actual_quota", return_value=actual
+        ) as get_quota, patch.object(
+            self.runner, "gpu_usage_by_account", return_value=fleet_usage
+        ):
+            code, data = self.api.dispatch("GET", "/api/accounts")
+
+        self.assertEqual(code, 200)
+        alice = next(a for a in data["accounts"] if a["id"] == self.alice.id)
+        self.assertEqual(alice["quota_actual"], actual)
+        self.assertEqual(alice["usage"]["gpu_hours"], 2.5)
+        self.assertEqual(alice["usage"]["active_jobs"], 3)
+        self.assertEqual(get_quota.call_count, len(data["accounts"]))
+        self.assertEqual(alice["credentials"], {})
+
+    def test_manual_account_quota_refresh_endpoint(self):
+        actual = {
+            "source": "kaggle",
+            "status": "fresh",
+            "fetched_at": "2026-12-02T09:00:00+00:00",
+            "resources": {},
+            "error": None,
+        }
+        with patch.object(
+            self.mgr, "get_actual_quota", return_value=actual
+        ) as get_quota:
+            code, data = self.api.dispatch(
+                "POST",
+                f"/api/accounts/{self.alice.id}/quota/refresh",
+                body_data={},
+            )
+
+        self.assertEqual(code, 200)
+        self.assertEqual(data["quota_actual"], actual)
+        get_quota.assert_called_once_with(
+            self.alice.id, force_refresh=True
+        )
+
     def test_files_listing_preview_and_traversal(self):
         job = self.finished_job()
         code, data = self.api.dispatch("GET", f"/api/runs/{job.id}/files")
@@ -464,6 +782,79 @@ class TestPanelApi(Phase4Base):
         code, data = self.api.dispatch("GET", f"/api/runs/{job.id}/logs")
         self.assertEqual(data["text"], "x")                         # FakeKaggle log entry data
 
+    def test_runs_list_pagination_status_search_and_account_filters(self):
+        for index in range(5):
+            job = self.add_job(
+                self.alice,
+                status=JobStatus.ERROR,
+                slug=f"broken-{index}",
+            )
+            job.error_message = "CUDA out of memory"
+            self.runner.save_job(job)
+
+        self.add_job(
+            self.alice,
+            status=JobStatus.DOWNLOADED,
+            slug="good-run",
+        )
+
+        other_account_job = self.add_job(
+            self.bob,
+            status=JobStatus.ERROR,
+            slug="other-account-error",
+        )
+        other_account_job.error_message = "Different failure"
+        self.runner.save_job(other_account_job)
+
+        code, first = self.api.dispatch(
+            "GET", "/api/runs", "limit=2&offset=0"
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(len(first["jobs"]), 2)
+        self.assertEqual(first["total"], 7)
+        self.assertEqual(first["offset"], 0)
+        self.assertEqual(first["limit"], 2)
+
+        code, last = self.api.dispatch(
+            "GET", "/api/runs", f"limit=2&offset={first['total'] - 1}"
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(len(last["jobs"]), 1)
+
+        code, succeeded = self.api.dispatch(
+            "GET", "/api/runs", "status=COMPLETE,DOWNLOADED&limit=50"
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            [job["kernel_slug"] for job in succeeded["jobs"]],
+            ["good-run"],
+        )
+        self.assertGreaterEqual(succeeded["counts"]["ERROR"], 6)
+
+        code, searched = self.api.dispatch(
+            "GET", "/api/runs", "q=out%20of%20MEMORY&limit=50"
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(searched["total"], 5)
+
+        code, exact = self.api.dispatch(
+            "GET", "/api/runs", "q=broken-3&status=ERROR"
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            [job["kernel_slug"] for job in exact["jobs"]],
+            ["broken-3"],
+        )
+
+        code, account_page = self.api.dispatch(
+            "GET", "/api/runs", f"account={self.alice.id}&limit=50"
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(account_page["total"], 6)
+        self.assertTrue(
+            all(job["account_id"] == self.alice.id for job in account_page["jobs"])
+        )
+
     def test_watchdog_endpoints(self):
         code, data = self.api.dispatch("GET", "/api/watchdog")
         self.assertEqual(code, 200)
@@ -476,6 +867,48 @@ class TestPanelApi(Phase4Base):
         self.assertEqual(data["settings"]["auth_check_hours"], 2.0)
         code, _ = self.api.dispatch("POST", "/api/watchdog/config", body_data={"auth_check_hours": -1})
         self.assertEqual(code, 400)
+
+    def test_selected_output_download_starts_background_task_and_task_is_queryable(self):
+        job = self.finished_job("download-test")
+        job.remote_version_after = "7"
+        job.remote_version_source = "push_ack"
+        self.runner.save_job(job)
+        destination = self.runner.outputs_dir / "downloads"
+        destination.mkdir(parents=True)
+        task = {
+            "id": "dl_test123", "job_id": job.id, "status": "queued",
+            "files_total": 2, "files_completed": 0,
+        }
+        with patch.object(self.api.output_download_tasks, "start", return_value=task) as start:
+            code, data = self.api.dispatch(
+                "POST", f"/api/runs/{job.id}/download",
+                body_data={"files": ["metrics.json", "history.csv"],
+                           "destination": str(destination), "version": "7"},
+            )
+        self.assertEqual(code, 202)
+        self.assertEqual(data["task"]["id"], "dl_test123")
+        self.assertEqual(start.call_args.args[:3], (
+            job.id, ["metrics.json", "history.csv"], str(destination),
+        ))
+        self.assertEqual(start.call_args.kwargs["version"], "7")
+
+        with patch.object(self.api.output_download_tasks, "get", return_value=task):
+            code, data = self.api.dispatch("GET", "/api/downloads/dl_test123")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["task"]["status"], "queued")
+
+    def test_selected_output_download_rejects_missing_file_list(self):
+        job = self.finished_job("download-missing-files")
+        code, data = self.api.dispatch(
+            "POST", f"/api/runs/{job.id}/download", body_data={"files": []}
+        )
+        self.assertEqual(code, 400)
+        self.assertIn("files", data["error"])
+
+    def test_unknown_download_task_returns_404(self):
+        code, data = self.api.dispatch("GET", "/api/downloads/dl_missing")
+        self.assertEqual(code, 404)
+        self.assertIn("not found", data["error"].lower())
 
 
 class TestHttpLayer(Phase4Base):
@@ -502,27 +935,254 @@ class TestHttpLayer(Phase4Base):
                 out.append((lines["event"], json.loads(lines["data"])))
         return out
 
+    def test_account_stream_terminates_local_cli_on_exit(self):
+        proc = MagicMock()
+        proc.poll.return_value = None
+        proc.stdout = MagicMock()
+
+        with patch(
+            "kaggle_fleet.account_manager.subprocess.Popen",
+            return_value=proc,
+        ), patch.object(self.mgr, "pull_refreshed_credentials") as pull:
+            with self.mgr.stream_kaggle(
+                self.alice,
+                ["kernels", "logs", "alice/stream/2", "--follow"],
+            ) as active:
+                self.assertIs(active, proc)
+
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=5)
+        proc.stdout.close.assert_called_once()
+        pull.assert_called_once_with(self.alice)
+
+    def test_runner_stream_pins_acknowledged_version(self):
+        job = self.add_job(
+            self.alice, status=JobStatus.RUNNING, slug="pinned"
+        )
+        job.remote_version_source = "push_ack"
+        job.remote_version_after = "2"
+        self.runner.save_job(job)
+
+        observed = {}
+        sentinel = object()
+
+        @contextmanager
+        def fake_stream(account, command):
+            observed["account"] = account.id
+            observed["command"] = command
+            yield sentinel
+
+        with patch.object(self.mgr, "stream_kaggle", side_effect=fake_stream):
+            with self.runner.stream_logs(job.id) as active:
+                self.assertIs(active, sentinel)
+
+        self.assertEqual(observed["account"], self.alice.id)
+        self.assertEqual(
+            observed["command"],
+            ["kernels", "logs", f"{job.kernel_id}/2", "--follow"],
+        )
+
+    def test_runner_streams_external_latest_run_with_identity_guards(self):
+        job = self.add_job(
+            self.alice, status=JobStatus.RUNNING, slug="external-live"
+        )
+        job.run_origin = "external"
+        job.external_run_key = "2026-12-03T12:00:00.000000+00:00"
+        self.runner.save_job(job)
+
+        observed = {}
+        sentinel = object()
+
+        @contextmanager
+        def fake_stream(account, command):
+            observed["account"] = account.id
+            observed["command"] = command
+            yield sentinel
+
+        with patch.object(
+            self.runner, "verify_external_run_identity", return_value=job
+        ) as verify, patch.object(
+            self.mgr, "stream_kaggle", side_effect=fake_stream
+        ):
+            with self.runner.stream_logs(job.id) as active:
+                self.assertIs(active, sentinel)
+
+        self.assertEqual(verify.call_count, 2)
+        self.assertEqual(observed["account"], self.alice.id)
+        self.assertEqual(
+            observed["command"],
+            ["kernels", "logs", job.kernel_id, "--follow"],
+        )
+
     def test_log_stream_sends_deltas_until_finished(self):
-        job = self.add_job(self.alice, status=JobStatus.RUNNING, slug="stream")
-        final = json.dumps([{"time": 1, "data": "Epoch 1/2\n"}, {"time": 2, "data": "Epoch 2/2 loss=0.1\n"}])
-        # The status flips to complete during the 2nd fetch; the 3rd pass sees it and ends.
-        logs = iter([json.dumps([{"time": 1, "data": "Epoch 1/2\n"}]), final, final])
+        job = self.add_job(
+            self.alice, status=JobStatus.RUNNING, slug="stream"
+        )
+        job.remote_version_source = "push_ack"
+        job.remote_version_after = "2"
+        self.runner.save_job(job)
 
-        def fake_logs(job_id, follow=False):
-            text = next(logs)
-            if "Epoch 2/2" in text:
-                self.kaggle.status["alice/stream"] = "complete"
-            return text
+        self.kaggle.status[job.kernel_id] = "complete"
 
-        with patch.object(self.runner, "get_logs", side_effect=fake_logs):
+        class ChunkReader:
+            def __init__(self, chunks):
+                self.chunks = iter(chunks)
+
+            def read(self, _size):
+                return next(self.chunks, b"")
+
+        @contextmanager
+        def fake_stream(job_id):
+            self.assertEqual(job_id, job.id)
+            proc = MagicMock()
+            vietnamese = "Tiếng Việt".encode()
+            proc.stdout = ChunkReader([
+                b"Epoch 1/2\n",
+                vietnamese[:4],
+                vietnamese[4:],
+                b"\nEpoch 2/2 loss=0.1\n",
+            ])
+            proc.wait.return_value = 0
+            yield proc
+
+        with patch.object(
+            self.runner, "stream_logs", side_effect=fake_stream
+        ):
             resp = self.get(f"/api/runs/{job.id}/logs/stream")
-            self.assertEqual(resp.headers["Content-Type"], "text/event-stream; charset=utf-8")
-            body = resp.read().decode()
+            self.assertEqual(
+                resp.headers["Content-Type"],
+                "text/event-stream; charset=utf-8",
+            )
+            body = resp.read().decode("utf-8")
+            self.assertTrue(body.startswith("retry: 30000" + chr(10) * 2))
+
         evs = self.events(body)
-        logs_ev = [d for e, d in evs if e == "log"]
-        self.assertEqual(logs_ev, [{"append": "Epoch 1/2\n"}, {"append": "Epoch 2/2 loss=0.1\n"}])
-        self.assertEqual([d for e, d in evs if e == "progress"][-1]["metrics"], {"loss": 0.1})
-        self.assertEqual(evs[-1], ("end", {"reason": "finished", "status": "COMPLETE"}))
+        logs_ev = [data for event, data in evs if event == "log"]
+        combined_logs = "".join(item["append"] for item in logs_ev)
+        self.assertEqual(
+            combined_logs,
+            "Epoch 1/2\nTiếng Việt\nEpoch 2/2 loss=0.1\n",
+        )
+        progress_ev = [data for event, data in evs if event == "progress"]
+        self.assertTrue(progress_ev)
+        self.assertEqual(progress_ev[-1]["metrics"], {"loss": 0.1})
+        self.assertEqual(
+            self.runner.get_job(job.id).last_log_snippet,
+            "Epoch 1/2" + chr(10) + "Tiếng Việt" + chr(10) + "Epoch 2/2 loss=0.1",
+        )
+        self.assertEqual(
+            evs[-1],
+            ("end", {"reason": "finished", "status": JobStatus.COMPLETE}),
+        )
+
+    def test_external_run_log_stream_is_available_to_dashboard(self):
+        job = self.add_job(
+            self.alice, status=JobStatus.RUNNING, slug="external-live-http"
+        )
+        job.run_origin = "external"
+        job.external_run_key = "2026-12-03T12:00:00.000000+00:00"
+        self.runner.save_job(job)
+
+        class ChunkReader:
+            def __init__(self):
+                self.chunks = iter([b"external epoch 1/2\n", b"loss=0.25\n", b""])
+
+            def read(self, _size):
+                return next(self.chunks)
+
+        @contextmanager
+        def fake_stream(account, command):
+            self.assertEqual(account.id, self.alice.id)
+            self.assertEqual(command, ["kernels", "logs", job.kernel_id, "--follow"])
+            proc = MagicMock()
+            proc.stdout = ChunkReader()
+            proc.wait.return_value = 0
+            yield proc
+
+        with patch.object(
+            self.runner, "verify_external_run_identity", return_value=job
+        ) as verify, patch.object(
+            self.mgr, "stream_kaggle", side_effect=fake_stream
+        ), patch(
+            "kaggle_fleet.server.http_server.worker_status",
+            return_value={"running": True},
+        ):
+            response = self.get(f"/api/runs/{job.id}/logs/stream")
+            body = response.read().decode("utf-8")
+
+        events = self.events(body)
+        log_text_value = "".join(
+            event["append"] for kind, event in events if kind == "log"
+        )
+        self.assertIn("external epoch 1/2", log_text_value)
+        self.assertIn("loss=0.25", log_text_value)
+        self.assertGreaterEqual(verify.call_count, 2)
+        self.assertEqual(events[-1][0], "end")
+
+    def test_external_log_stream_stops_when_a_newer_run_replaces_it(self):
+        job = self.add_job(
+            self.alice, status=JobStatus.RUNNING, slug="external-superseded-stream"
+        )
+        job.run_origin = "external"
+        job.external_run_key = "2026-12-03T12:00:00.000000+00:00"
+        self.runner.save_job(job)
+
+        class DelayedReader:
+            def __init__(self):
+                self.index = 0
+
+            def read(self, _size):
+                self.index += 1
+                if self.index == 1:
+                    return b"old run: epoch 1\n"
+                if self.index == 2:
+                    time.sleep(0.25)
+                    return b"new run content must not leak\n"
+                return b""
+
+        checks = {"count": 0}
+
+        def verify_identity(job_id):
+            self.assertEqual(job_id, job.id)
+            checks["count"] += 1
+            if checks["count"] >= 3:
+                current = self.runner.get_job(job.id)
+                current.status = JobStatus.UNKNOWN
+                current.status_uncertain = True
+                current.error_message = "A newer Kaggle run may have replaced this external run."
+                self.runner.save_job(current)
+                raise RuntimeError(current.error_message)
+            return job
+
+        @contextmanager
+        def fake_stream(account, command):
+            self.assertEqual(account.id, self.alice.id)
+            self.assertEqual(command, ["kernels", "logs", job.kernel_id, "--follow"])
+            proc = MagicMock()
+            proc.stdout = DelayedReader()
+            proc.wait.return_value = 0
+            yield proc
+
+        with patch.object(
+            self.runner, "verify_external_run_identity", side_effect=verify_identity
+        ), patch.object(
+            self.mgr, "stream_kaggle", side_effect=fake_stream
+        ), patch(
+            "kaggle_fleet.server.http_server.worker_status",
+            return_value={"running": True},
+        ):
+            response = self.get(f"/api/runs/{job.id}/logs/stream")
+            body = response.read().decode("utf-8")
+
+        events = self.events(body)
+        log_text_value = "".join(
+            event["append"] for kind, event in events if kind == "log"
+        )
+        self.assertIn("old run: epoch 1", log_text_value)
+        self.assertNotIn("new run content", log_text_value)
+        self.assertEqual(self.runner.get_job(job.id).status, JobStatus.UNKNOWN)
+        self.assertTrue(self.runner.get_job(job.id).status_uncertain)
+        self.assertEqual(events[-1][1]["reason"], "outcome_unknown")
 
     def test_log_stream_guards(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -550,3 +1210,111 @@ class TestHttpLayer(Phase4Base):
         self.assertIn("sandbox", resp.headers["Content-Security-Policy"])
         self.assertEqual(resp.headers["X-Content-Type-Options"], "nosniff")
         self.assertIn(b"Run report", resp.read())
+
+
+class TestPreflightQuotaAuthority(Phase4Base):
+    def _fresh_quota(self, remaining, total=30.0):
+        return {
+            "source": "kaggle",
+            "status": "fresh",
+            "fetched_at": "2026-12-19T00:00:00+00:00",
+            "resources": {"GPU": {
+                "used_hours": total - remaining,
+                "remaining_hours": remaining,
+                "total_hours": total,
+                "refresh_at": "2026-12-20T00:00:00+00:00",
+            }},
+            "error": None,
+        }
+
+    def test_fresh_actual_quota_overrides_higher_fleet_estimate(self):
+        self.add_job(self.alice, status=JobStatus.COMPLETE, hours=20, runtime=20 * 3600)
+        with patch.object(self.mgr, "get_actual_quota", return_value=self._fresh_quota(8.0)):
+            checks = self.runner.preflight_check(
+                __import__("kaggle_fleet.models", fromlist=["RunOptions"]).RunOptions(
+                    notebook="train.ipynb"
+                ),
+                self.alice,
+            )
+        codes = {item["code"] for item in checks}
+        self.assertNotIn("quota_exhausted", codes)
+        self.assertNotIn("quota_unverified", codes)
+
+    def test_fresh_actual_zero_remaining_is_hard_block(self):
+        with patch.object(self.mgr, "get_actual_quota", return_value=self._fresh_quota(0.0)):
+            checks = self.runner.preflight_check(
+                __import__("kaggle_fleet.models", fromlist=["RunOptions"]).RunOptions(
+                    notebook="train.ipynb"
+                ),
+                self.alice,
+            )
+        quota = [item for item in checks if item["code"] == "quota_exhausted"]
+        self.assertEqual(len(quota), 1)
+        self.assertEqual(quota[0]["level"], "error")
+        self.assertIn("Kaggle reports", quota[0]["message"])
+
+    def test_stale_or_unavailable_quota_never_hard_blocks_by_estimate(self):
+        snapshots = [
+            {
+                "source": "kaggle", "status": "stale", "fetched_at": "2026-12-18T00:00:00+00:00",
+                "resources": {"GPU": {
+                    "used_hours": 29.0, "remaining_hours": 1.0, "total_hours": 30.0,
+                }}, "error": "offline",
+            },
+            {"source": "kaggle", "status": "unavailable", "resources": {}, "error": "offline"},
+        ]
+        for snapshot in snapshots:
+            with self.subTest(status=snapshot["status"]), patch.object(
+                self.mgr, "get_actual_quota", return_value=snapshot
+            ), patch.object(
+                self.runner,
+                "gpu_usage_by_account",
+                return_value={self.alice.id: {"gpu_hours": 35.0, "tpu_hours": 0.0,
+                                              "active_jobs": 0, "active_accelerator_jobs": 0}},
+            ):
+                checks = self.runner.preflight_check(
+                    RunOptions(notebook="train.ipynb"),
+                    self.alice,
+                )
+            self.assertNotIn("quota_exhausted", {item["code"] for item in checks})
+            self.assertIn("quota_unverified", {item["code"] for item in checks})
+
+    def test_unavailable_quota_with_no_usage_does_not_add_warning(self):
+        with patch.object(
+            self.mgr,
+            "get_actual_quota",
+            return_value={"source": "kaggle", "status": "unavailable", "resources": {}},
+        ):
+            checks = self.runner.preflight_check(
+                RunOptions(notebook="train.ipynb"), self.alice
+            )
+        codes = {item["code"] for item in checks}
+        self.assertNotIn("quota_unverified", codes)
+        self.assertNotIn("quota_low", codes)
+
+    def test_estimated_low_quota_is_warning_not_unverified_or_hard_block(self):
+        with patch.object(
+            self.mgr,
+            "get_actual_quota",
+            return_value={"source": "kaggle", "status": "unavailable", "resources": {}},
+        ), patch.object(
+            self.runner,
+            "gpu_usage_by_account",
+            return_value={self.alice.id: {"gpu_hours": 28.5, "tpu_hours": 0.0,
+                                          "active_jobs": 0, "active_accelerator_jobs": 0}},
+        ):
+            checks = self.runner.preflight_check(
+                RunOptions(notebook="train.ipynb"), self.alice
+            )
+        quota = [item for item in checks if item["code"].startswith("quota_")]
+        self.assertEqual([item["code"] for item in quota], ["quota_low"])
+        self.assertEqual(quota[0]["level"], "warning")
+        self.assertIn("not a hard limit", quota[0]["message"])
+
+    def test_blocked_notebook_does_not_fetch_kaggle_quota(self):
+        with patch.object(self.mgr, "get_actual_quota") as get_quota:
+            checks = self.runner.preflight_check(
+                RunOptions(notebook="empty.ipynb"), self.alice
+            )
+        self.assertIn("no_code", {item["code"] for item in checks})
+        get_quota.assert_not_called()

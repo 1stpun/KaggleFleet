@@ -62,7 +62,7 @@ def parse_grid(spec: list[str] | dict[str, Any]) -> dict[str, list[Any]]:
 
 def expand_grid(grid: dict[str, list[Any]]) -> list[dict[str, Any]]:
     keys = list(grid)
-    return [dict(zip(keys, combo)) for combo in itertools.product(*(grid[k] for k in keys))]
+    return [dict(zip(keys, combo, strict=True)) for combo in itertools.product(*(grid[k] for k in keys))]
 
 
 def _slugify(text: str) -> str:
@@ -103,7 +103,7 @@ def plan_sweep(
     base = options.slug or info.slug
     group = f"sw_{time.strftime('%Y%m%d_%H%M%S')}_{_slugify(base)[:12]}_{uuid.uuid4().hex[:4]}"
     items = []
-    for combo, slug in zip(combos, sweep_slugs(base, combos)):
+    for combo, slug in zip(combos, sweep_slugs(base, combos), strict=True):
         opts = RunOptions.from_dict(options.to_dict())
         opts.params = {**(options.params or {}), **combo}
         opts.slug = slug

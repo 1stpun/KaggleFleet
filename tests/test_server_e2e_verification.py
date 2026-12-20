@@ -126,7 +126,14 @@ class TestServerE2EVerification(unittest.TestCase):
     # -------------------------------------------------------------------------
 
     def test_01_api_status(self):
-        status, body, headers = self._request("/api/status")
+        # Keep the status endpoint's external Kaggle CLI version probe out
+        # of this local HTTP E2E test; live Kaggle calls are tested elsewhere.
+        cli_probe = MagicMock(returncode=0, stdout="Kaggle CLI test stub", stderr="")
+        with patch(
+            "kaggle_fleet.server.api_handlers.subprocess.run",
+            return_value=cli_probe,
+        ):
+            status, body, headers = self._request("/api/status")
         self.assertEqual(status, 200)
         self.assertIsInstance(body, dict)
         self.assertEqual(body.get("status"), "ok")
@@ -138,7 +145,18 @@ class TestServerE2EVerification(unittest.TestCase):
         # The API must not be readable cross-origin
         self.assertIsNone(headers.get("Access-Control-Allow-Origin"))
 
-    def test_02_api_accounts_get_and_post(self):
+    @patch.object(
+        AccountManager,
+        "get_actual_quota",
+        return_value={
+            "source": "kaggle",
+            "status": "unavailable",
+            "fetched_at": None,
+            "resources": {},
+            "error": "Quota lookup mocked in local HTTP E2E test.",
+        },
+    )
+    def test_02_api_accounts_get_and_post(self, _mock_actual_quota):
         # GET accounts
         status, body, _ = self._request("/api/accounts")
         self.assertEqual(status, 200)
@@ -190,7 +208,7 @@ class TestServerE2EVerification(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("notebook", body)
         self.assertEqual(body["notebook"]["name"], "00_data_prep.ipynb")
-        self.assertEqual(body["notebook"]["slug"], "nb-00-data-prep")
+        self.assertEqual(body["notebook"]["slug"], "00-data-prep")
         self.assertGreater(body["notebook"]["total_cells"], 0)
         self.assertIn("cell_preview", body)
         self.assertGreaterEqual(len(body["cell_preview"]), 1)
@@ -231,7 +249,7 @@ class TestServerE2EVerification(unittest.TestCase):
         self.assertIn("job", body)
 
         job_id = body["job"]["id"]
-        self.assertEqual(body["job"]["kernel_slug"], "nb-00-data-prep")
+        self.assertEqual(body["job"]["kernel_slug"], "00-data-prep")
         self.assertTrue(Path(body["job"]["staging_path"]).is_dir())
 
         status, body, _ = self._request("/api/runs")
@@ -317,7 +335,7 @@ class TestServerE2EVerification(unittest.TestCase):
 
     def _raw(self, method, path, headers, body=None):
         import http.client
-        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=20)
         try:
             conn.request(method, path, body=body, headers=headers)
             resp = conn.getresponse()

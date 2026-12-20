@@ -81,7 +81,7 @@ copying notebooks around, and tracking who ran what. KaggleFleet does that part 
 
 ## Install
 
-You need Python 3.9 or newer on **Linux or macOS**. On Windows, use WSL.
+You need Python 3.11 or newer and Kaggle CLI 2.2.5 or newer on **Linux or macOS**. On Windows, use WSL.
 
 ```bash
 pipx install kaggle-fleet          # recommended: isolated, puts `kfleet` on your PATH
@@ -92,7 +92,7 @@ pip install kaggle-fleet
 To try the latest unreleased code: `pipx install git+https://github.com/towhaEL/KaggleFleet.git`.
 
 This installs two commands, `kfleet` and its longer alias `kaggle-fleet`, and pulls in the official `kaggle` CLI.
-Browser sign-in (`kfleet account login`) requires Kaggle CLI 2.x. API-key accounts work with 1.7 and newer.
+Kaggle CLI 2.2.5 or newer is required so version-qualified status, logs and output requests target the requested version rather than silently falling back to latest.
 
 Check your setup:
 
@@ -261,6 +261,15 @@ Only one worker runs per state directory. `kfleet serve` runs the same loop insi
 (`--no-worker` turns that off) unless a separate `kfleet worker` is already running.
 `kfleet doctor` and `GET /api/status` report whether a worker is alive.
 
+**Runs started directly on Kaggle.com are also discovered.** Every 2 minutes, the worker checks the
+latest kernels owned by each enabled, valid linked account (`kaggle kernels list --mine`). When a
+kernel's `lastRunTime` changes, KaggleFleet imports that run into the Dashboard and sends
+`EXTERNAL_RUN_DETECTED`; normal `KAGGLE_QUEUED`, `RUNNING`, `COMPLETE`, `ERROR` or `CANCELLED`
+notifications follow as status is polled. Runs started by KaggleFleet remain tracked through their
+existing push/MCP path. The two origins are labelled separately in the run table. The first scan
+seeds old history and imports only recent runs it can confirm, so it does not create notifications
+for an entire account history. A worker must be running for discovery and notifications.
+
 The **queue** holds runs to start later. Queuing uses no quota; the worker pushes each item when its
 dependencies have finished and its account has a free session (Kaggle allows 2 per account):
 
@@ -312,28 +321,39 @@ kfleet run sweep 02_train.ipynb --grid lr=1e-4,3e-4 --grid seed=1,2 --account au
 Each combination is a separate run that uses quota, so grids larger than `--max-runs` (default 16) are
 refused.
 
-**Runs longer than 12 hours.** `--max-chains N` splits a run into up to N chunks on the same account and
-kernel slug. When chunk *k* completes, the worker pushes chunk *k+1* with chunk *k*'s output attached, so
-checkpoints saved to `/kaggle/working/` show up under `/kaggle/input/<slug>/`. The notebook receives
-`FLEET_CHAIN_INDEX`, `FLEET_MAX_CHAINS` and `FLEET_RESUME_DIR` (`None` in chunk 1):
+**Chained runs and manifest-gated Long-Run.** The existing `--max-chains N` option queues up to N
+notebook versions on the same account and slug. By itself, chaining does **not** understand a notebook's
+training state: it cannot discover arbitrary checkpoint variables or guarantee that training resumes.
+A notebook must implement its own checkpoint/load logic. The legacy `--stop-file` mechanism is separate
+and requires downloaded outputs.
 
-```python
-import os, time
-start = time.time()
-ckpt = os.path.join(FLEET_RESUME_DIR, "ckpt.pt") if FLEET_RESUME_DIR else None
-# ... load ckpt if present, then train; stop well before --max-runtime and save to /kaggle/working ...
-if finished:
-    open("/kaggle/working/DONE", "w").close()      # with --stop-file DONE, later chunks are skipped
-```
+For notebooks that implement the KaggleFleet Long-Run protocol, opt into manifest-gated chaining with
+`--long-run`. The first supported reference is the E10 CSDB CIFAR-10 template. It preserves E10's
+training cells and current research artifacts, adds a versioned manifest and a checksummed checkpoint
+bundle, and restores the previous segment before calling the existing `try_resume()` function.
+Fleet pins one immutable notebook source snapshot for the entire chain and validates the parent manifest,
+source hash, experiment/config identity, and every checkpoint bundle member before it pushes the next
+segment. A parent manifest marked `completed` stops the chain; only a valid `yielded` manifest allows
+another segment. Missing, stale, or mismatched output fails closed.
 
 ```bash
-kfleet queue add 02_train.ipynb --account bob --max-chains 3 --max-runtime 39600 --stop-file DONE
+kfleet queue add 02_train_longrun.ipynb --account alice --max-chains 3 --long-run
 ```
 
-A chunk that fails stops the chain. A kernel stopped by Kaggle's time limit may not keep its outputs, so
-make the notebook stop on its own and use `--max-runtime` only as a safety net. Anything queued with
-`--after` the chained run waits for its last chunk. `run push --max-chains` pushes chunk 1 right away and
-queues the rest.
+`--long-run` requires `--max-chains` of at least 2, automatic output downloads, and no `--max-runtime`
+(the latter is Kaggle's hard timeout and can kill a notebook before it saves its checkpoint). The current
+cooperative budget is 11 hours for CPU/GPU and 8 hours for TPU; the TPU value and the notebook's
+20-minute finalization reserve are conservative provisional settings that must be reviewed against a
+live Spike. Long-Run currently requires a CLI-backed account because the MCP ZIP-only output path cannot
+validate and restore the complete checkpoint bundle. Use the supplied E10 template or explicitly port a
+notebook to the Long-Run manifest/checkpoint contract; arbitrary notebooks are not auto-detected.
+
+**Live Kaggle validation is still required before relying on Long-Run.** In particular, the same-slug
+self-reference used to expose the previous segment under `/kaggle/input/<slug>`, the exact mounted version,
+and multi-segment checkpoint carry-forward have not yet been verified on Kaggle. The implementation's
+offline tests validate Fleet's contract and fail-closed behavior, not Kaggle's platform behavior. See
+[`docs/LONG_RUN.md`](docs/LONG_RUN.md) for the protocol and current limitations, and the
+[E10 reference template](examples/long_run/E10_CSDB_CIFAR10_LongRun_Template.ipynb).
 
 **Local data.** `kfleet dataset sync ./data` uploads a folder as a private dataset
 (`<account>/kfleet-data`, or `--slug`), or adds a new version if it exists, then waits until Kaggle has
@@ -378,14 +398,14 @@ from other accounts come through a dataset bridge (`"bridge": false` turns that 
 
 ## Notifications
 
-KaggleFleet can tell you when a run finishes or fails, through Telegram, a webhook (Slack, Discord or
+KaggleFleet reports queue and run lifecycle changes through Telegram, a webhook (Slack, Discord or
 anything that accepts JSON) or a local shell command:
 
 ```bash
 kfleet notify telegram --chat-id 123456789     # asks for the bot token without echoing it
 kfleet notify webhook https://hooks.slack.com/services/...
 kfleet notify command 'notify-send "KaggleFleet" "$KFLEET_MESSAGE"'
-kfleet notify events COMPLETE ERROR CANCELLED DOWNLOADED
+kfleet notify events QUEUE_ADDED PUSHED SUBMISSION_UNKNOWN KAGGLE_QUEUED RUNNING COMPLETE ERROR CANCELLED DOWNLOADED
 kfleet notify test
 kfleet notify status                            # secrets are never shown
 ```
@@ -393,6 +413,28 @@ kfleet notify status                            # secrets are never shown
 Settings are stored in `~/.kaggle_fleet/notifications.json` (mode `0600`). For Telegram you can instead
 set `KAGGLE_FLEET_TELEGRAM_BOT_TOKEN` and `KAGGLE_FLEET_TELEGRAM_CHAT_ID`. Credentials that appear in
 error text are masked before a message is sent.
+
+When Telegram is configured, `kfleet serve` also starts a private-chat-only Telegram Control Center.
+Send `/start` to the bot to open its inline-button menu. It can show worker/server status, recent
+internal and external runs, linked accounts, actual Kaggle GPU/TPU quota, run logs and output listings.
+Run notifications include buttons for status/logs and, after completion, outputs and the Kaggle page.
+The optional Dashboard button requires `KAGGLE_FLEET_DASHBOARD_URL` to be an HTTPS URL reachable from
+your phone. For security, only the configured one-to-one private chat is authorized; group chats and
+other users are ignored. The controller is read-only: it cannot push, stop or delete notebooks, or
+change account credentials/settings. See [`docs/telegram-control.md`](docs/telegram-control.md).
+
+The lifecycle events are:
+- `QUEUE_ADDED`: a notebook entered KaggleFleet Queue; the message includes new items, queue positions, accounts and queue counts.
+- `PUSHED`: Kaggle accepted the notebook push. This acknowledgement does not mean execution has started.
+- `SUBMISSION_UNKNOWN`: KaggleFleet could not verify whether a push was accepted. Inspect Kaggle before retrying; the job is not automatically resubmitted.
+- `EXTERNAL_RUN_DETECTED`: a run started directly on Kaggle.com was discovered under a linked account.
+- `KAGGLE_QUEUED`: a status poll confirmed that Kaggle placed the kernel in its execution queue.
+- `RUNNING`: a status poll confirmed that execution has started.
+- `COMPLETE`, `ERROR` and `CANCELLED`: the corresponding terminal state was observed.
+
+After a successful push, a job is recorded as `SUBMITTED`. It becomes `QUEUED` or `RUNNING` only
+after a Kaggle status check confirms that state. This avoids treating a push acknowledgement as
+proof that the notebook is already executing.
 
 Notifications are sent by the `kfleet` process that notices a change: `kfleet worker`, `kfleet serve`,
 `run push --watch` or `run status`. Run a worker to get them without watching. The worker also sends
@@ -598,8 +640,9 @@ Run `kfleet <command> <subcommand> --help` for every option.
 ## Limitations
 
 - **The GPU hours shown are estimates.** They count only runs launched through KaggleFleet, and a run's end time is when KaggleFleet noticed it finished. Kaggle's own quota page is authoritative.
-- **Status is polled.** Status comes from `kaggle kernels status`, so runs are refreshed only while a `kfleet worker` or `kfleet serve` is running, while you watch them (`--watch`), or when you ask (`run status`).
-- **Stopping a run deletes its kernel.** Kaggle has no public cancel call, so `kfleet run stop` deletes the kernel (and its earlier versions and outputs) on Kaggle. To keep the kernel, stop the run on kaggle.com instead.
+- **Status is polled.** Internal and discovered external runs are refreshed while a `kfleet worker` or `kfleet serve` is running, while you watch an internal run (`--watch`), or when you ask (`run status`). External discovery scans the first 200 most-recently-run owned kernels per account; first-start bootstrap checks up to 25 recent candidates per scan and retries the remainder on later scans. Kaggle exposes only each kernel's latest run timestamp, so multiple external launches of one kernel between scans can collapse to the latest one; internal/external origin correlation uses a five-minute timestamp window.
+- **External-run logs and outputs are latest-run guarded.** Kaggle's CLI status and output commands describe the latest run when no numeric version is supplied. For an external run, KaggleFleet checks `lastRunTime` before and after snapshot requests and during live log streams; if a later run has replaced it, the old job becomes uncertain and its latest-only logs/outputs are refused. External live logs use Kaggle CLI `kernels logs --follow`; automatic bulk downloads are disabled, and individual ZIP downloads are available only while that run is still the latest.
+- **Stopping a run deletes its kernel.** Kaggle has no public cancel call, so `kfleet run stop` deletes the kernel (and its earlier versions and outputs) on Kaggle. KaggleFleet deliberately does not offer the destructive stop action for external runs; stop those on kaggle.com instead.
 - **Linux and macOS only** (symlink-based sandboxes). On Windows, use WSL.
 
 ## Development

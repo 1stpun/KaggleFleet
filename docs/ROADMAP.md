@@ -109,16 +109,34 @@ These two items turn KaggleFleet from a single-run launcher into an unattended e
 
 ## Phase 3: Multi-Run & Multi-Account Scaling
 
-> **Status: implemented** (see `CHANGELOG.md`, *Unreleased*). Chaining, sweeps and the output bridge
-> are queue features, so they need a running `kfleet worker` or `kfleet serve`.
+> **Status: basic chaining implemented; manifest-gated Long-Run is in progress.** Chaining, sweeps and
+> the output bridge are queue features, so they need a running `kfleet worker` or `kfleet serve`. The
+> Long-Run protocol has offline implementation/tests, but still requires an approved live Kaggle Spike.
 
-### 7. Auto-Resume Chaining for >12h Training Runs (`--max-chains`)
-- **Feasibility:** High (small–medium effort).
-- **Why here:** A specialized scheduler rule for Kaggle's 12-hour session limit (`config.KAGGLE_SESSION_LIMIT_SECONDS`).
-- **How to build:**
-  - Allow `kfleet run push train.ipynb --max-runtime 39600 --max-chains 3` (or `queue add`).
-  - When chunk *k* finishes (or reaches `--max-runtime`), the scheduler automatically submits chunk *k+1* on the **same account** and **same slug** with `--kernel-source <username>/<slug>` attached so `/kaggle/working/` checkpoints from chunk *k* appear under `/kaggle/input/<slug>/`.
-  - Support an optional stop condition (e.g., stop early if output contains a `DONE` marker file).
+### 7. Manifest-Gated Long-Run for Training Sessions (`--long-run`)
+- **Feasibility:** Medium; the queue already supports chained versions, but reliable resume needs an
+  explicit notebook checkpoint contract and live Kaggle validation.
+- **Existing behavior:** `--max-chains N` creates sequential jobs on the same account/slug and attaches
+  the previous notebook as a kernel source. This mechanism alone does not understand training state,
+  cannot detect arbitrary checkpoint variables, and does not guarantee a notebook has resumed correctly.
+- **Long-Run implementation:** Opt-in `kfleet queue add <notebook> --max-chains N --long-run` pins one
+  immutable local notebook snapshot for the chain. Each successor waits for the previous job's complete
+  output, validates `kagglefleet_longrun_manifest.json` and the SHA-256-verified
+  `kagglefleet_checkpoint.zip`, and proceeds only for a `yielded/running` experiment. A
+  `completed/completed` manifest ends the remaining chain. Missing, stale, or mismatched output fails
+  closed.
+- **Notebook contract:** The E10 CSDB CIFAR-10 notebook is the first reference template. It retains its
+  training structure and research outputs while adding a Long-Run bootstrap, parent checkpoint restore,
+  cooperative yield, and manifest/bundle finalization. Arbitrary notebooks are not auto-detected; they
+  must implement the protocol. E7.3 and E7-M7 are future ports after E10 passes its live Spike.
+- **Runtime policy:** initial cooperative budget is 11 hours for CPU/GPU and 8 hours for TPU. The TPU
+  budget and 20-minute finalization reserve are provisional. Do not pass `--max-runtime` with
+  `--long-run`, because it maps to Kaggle's hard session timeout and can kill finalization.
+- **Current limitations:** Long-Run requires auto-downloaded outputs and a CLI-backed account. The MCP
+  ZIP-only output integration cannot validate/extract the complete parent bundle and is rejected.
+- **Required before production:** an approved CPU Spike must verify same-slug self-reference, mounted
+  version and path, parent manifest discovery, checkpoint restore, and output retention. Offline tests
+  do not establish those Kaggle platform behaviors. See [`LONG_RUN.md`](LONG_RUN.md).
 
 ### 8. Parameterized Runs & Hyperparameter Sweeps (`--param` / `--grid`)
 - **Feasibility:** High (medium effort, 100% stdlib).

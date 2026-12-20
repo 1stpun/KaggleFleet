@@ -79,7 +79,9 @@ class StopBase(Phase2Base):
 class TestStopRun(StopBase):
     def test_stop_deletes_kernel_and_marks_cancelled(self):
         job = self.pushed_job()
-        self.assertEqual(job.status, JobStatus.RUNNING)
+        self.assertEqual(job.status, JobStatus.SUBMITTED)
+        self.assertIsNotNone(job.submitted_at)
+        self.assertIsNone(job.started_at)
         result = stop_run(self.runner, job.id)
         self.assertTrue(result["stopped"])
         self.assertEqual(self.deletes(), [["kernels", "delete", job.kernel_id, "-y"]])
@@ -89,6 +91,14 @@ class TestStopRun(StopBase):
         self.assertIsNotNone(stored.completed_at)
         self.assertIn("deleted on Kaggle", stored.error_message)
         self.assertEqual(len(self.events("CANCELLED")), 1)
+
+        # Reclaiming the same lifecycle event after reload must not resend it.
+        self.runner._notify_once(
+            "CANCELLED", stored,
+            f"Kernel {job.kernel_id} was stopped (kernel deleted).",
+        )
+        self.assertEqual(len(self.events("CANCELLED")), 1)
+
         # Output Kaggle still had was saved first, in a folder of its own.
         saved = result["saved_outputs"]
         self.assertEqual(saved["files"], ["out.txt"])

@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 import shutil
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,10 +15,13 @@ from urllib.parse import parse_qs
 
 from .. import __version__, config
 from ..account_manager import AccountManager
-from ..models import JobStatus, RunOptions
-from ..notebook_manager import NotebookManager
 from ..kaggle_runner import KaggleRunner, PreflightError, empty_usage, quota_info
-from ..notebook_manager import validate_params
+from ..models import JobStatus, RunOptions
+from ..monitor import LiveMonitor, MonitorStatusProvider
+from ..notebook_manager import NotebookManager, validate_params
+from ..output_manager import (
+    OutputAdapter, OutputDownloadTaskManager, OutputError, ZipOutputManager,
+)
 from ..preflight import PreflightChecker
 from ..registry import NotebookRegistry, RegistryError
 from ..run_controller import (
@@ -62,6 +66,9 @@ class ApiDispatcher:
         runner: KaggleRunner | None = None,
         storage: StorageEngine | None = None,
         allow_command_config: bool = True,
+        output_adapter: OutputAdapter | None = None,
+        status_provider: MonitorStatusProvider | None = None,
+        session_controllers: Mapping[str, Any] | None = None,
     ) -> None:
         # Configuring the shell-command notification channel runs commands on
         # this machine, so it is refused when the panel listens beyond loopback.
@@ -90,6 +97,15 @@ class ApiDispatcher:
             source_manager=self.source_manager,
             preflight=self.preflight,
         )
+        self.output_manager = ZipOutputManager(
+            runner=self.runner, storage=self.storage, adapter=output_adapter
+        )
+        self.output_download_tasks = OutputDownloadTaskManager(self.output_manager)
+        self.monitor = LiveMonitor(self.runner, status_provider=status_provider)
+        from ..restart_manager import QueuedJobRestarter
+        self.restarter = QueuedJobRestarter(
+            self.runner, session_controllers=session_controllers
+        )
 
     def dispatch(
         self,
@@ -116,7 +132,7 @@ class ApiDispatcher:
                 return self._handle_accounts(method, clean_path[2:], query, body_data or {})
 
             elif resource == "notebooks":
-                return self._handle_notebooks(method, clean_path[2:], query)
+                return self._handle_notebooks(method, clean_path[2:], query, body_data or {})
 
             elif resource == "registry":
                 return self._handle_registry(method, clean_path[2:], query, body_data or {})
@@ -129,6 +145,14 @@ class ApiDispatcher:
 
             elif resource == "runs":
                 return self._handle_runs(method, clean_path[2:], query, body_data or {})
+
+            elif resource == "downloads":
+                if method != "GET" or len(clean_path) != 3:
+                    return 405, {"error": "GET /api/downloads/{task_id} is required"}
+                task = self.output_download_tasks.get(clean_path[2])
+                if task is None:
+                    return 404, {"error": "Download task not found"}
+                return 200, {"task": task}
 
             elif resource == "queue":
                 return self._handle_queue(method, clean_path[2:], query, body_data or {})
@@ -235,6 +259,7 @@ class ApiDispatcher:
                 for a in accounts:
                     d = self._public(a)
                     d["usage"] = usage.get(a.id, empty_usage())
+                    d["quota_actual"] = self.account_manager.get_actual_quota(a.id)
                     out.append(d)
                 return 200, {
                     "accounts": out,
@@ -331,6 +356,19 @@ class ApiDispatcher:
 
         acc_id = sub_path[0]
 
+        # POST /api/accounts/:id/quota/refresh
+        if len(sub_path) == 3 and sub_path[1:] == ["quota", "refresh"]:
+            if method != "POST":
+                return 405, {"error": "Method Not Allowed"}
+            acc = self.account_manager.get_account(acc_id)
+            if not acc:
+                return 404, {"error": f"Account '{acc_id}' not found"}
+            return 200, {
+                "quota_actual": self.account_manager.get_actual_quota(
+                    acc.id, force_refresh=True
+                )
+            }
+
         # DELETE /api/accounts/:id
         if len(sub_path) == 1 and method == "DELETE":
             ok = self.account_manager.delete_account(acc_id)
@@ -379,7 +417,39 @@ class ApiDispatcher:
         method: str,
         sub_path: list[str],
         query: dict[str, list[str]],
+        body: dict[str, Any] | None = None,
     ) -> tuple[int, dict[str, Any]]:
+        body = body or {}
+
+        # POST /api/notebooks/directory: change and persist the discovery root.
+        if sub_path == ["directory"]:
+            if method != "POST":
+                return 405, {"error": "Method Not Allowed"}
+            raw_path = body.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return 400, {"error": "Missing or invalid 'path' parameter"}
+            try:
+                candidate = Path(raw_path.strip()).expanduser().resolve(strict=True)
+            except (OSError, RuntimeError, ValueError):
+                return 400, {"error": "Notebook directory does not exist or cannot be resolved"}
+            if not candidate.is_dir():
+                return 400, {"error": "The selected notebook path is not a directory"}
+            try:
+                self.storage._atomic_write(
+                    self.storage.base_dir / "notebooks_dir.json",
+                    {"path": str(candidate)},
+                    mode=0o600,
+                )
+            except Exception as exc:
+                return 500, {"error": f"Could not save notebook directory ({type(exc).__name__})"}
+            self.notebook_manager.set_notebooks_dir(candidate)
+            notebooks = self.notebook_manager.list_notebooks()
+            return 200, {
+                "notebooks": [n.to_dict() for n in notebooks],
+                "directory": str(candidate),
+                "count": len(notebooks),
+            }
+
         if method != "GET":
             return 405, {"error": "Method Not Allowed"}
 
@@ -528,12 +598,17 @@ class ApiDispatcher:
                         attach_outputs=bool(body.get("attach_outputs") or body.get("bridge_outputs")),
                         bridge_outputs=bool(body.get("bridge_outputs", False)),
                         max_runtime=max_runtime,
+                        long_run=bool(body.get("long_run", False)),
                         **self._chain_args(body),
                     )
                 except PreflightError as e:
                     return 409, {"error": str(e), "preflight": e.checks}
                 except FileNotFoundError as e:
                     return 404, {"error": str(e)}
+                except ValueError as e:
+                    return 400, {"error": str(e)}
+                except OSError as e:
+                    return 400, {"error": str(e)}
                 return 201, {"success": True, "item": queue.public(item)}
             if method == "DELETE":
                 return 200, {"success": True,
@@ -1031,6 +1106,7 @@ class ApiDispatcher:
                 max_runtime=max_runtime,
                 title=body.get("title"),
                 slug=body.get("slug"),
+                version_label=body.get("version_label"),
                 enable_internet=boolean_field("enable_internet", True),
                 strip_outputs=boolean_field("strip_outputs", False),
                 auto_download=boolean_field("auto_download", False),
@@ -1124,6 +1200,34 @@ class ApiDispatcher:
                         ),
                     }
 
+                if resolution == "acknowledged_status":
+                    job = self.controller.reconcile_acknowledged_status(
+                        confirmation_id,
+                        acknowledgement=body.get("acknowledgement", ""),
+                        remote_version_id=body.get("remote_version_id", ""),
+                        observed_status=body.get("observed_status", ""),
+                        note=body.get("note", ""),
+                    )
+                    resolved = self.controller.get(confirmation_id) or {}
+                    safe = {key: value for key, value in resolved.items() if key != "token"}
+                    return 200, {
+                        "success": True,
+                        "job": job.to_dict(),
+                        "confirmation": safe,
+                        "message": (
+                            f"Observed status {job.status} recorded for already "
+                            f"push-acknowledged Kaggle version {job.remote_version_after} "
+                            f"on {job.kernel_id}. The push acknowledgement and consumed "
+                            "confirmation remain preserved. "
+                            + (
+                                "Because this is a terminal status, the job no longer counts "
+                                "as an active accelerator session."
+                                if job.status in (JobStatus.COMPLETE, JobStatus.ERROR, JobStatus.CANCELLED)
+                                else "The job continues to reserve an active accelerator session."
+                            )
+                        ),
+                    }
+
                 if resolution == "submitted":
                     job = self.controller.reconcile_submitted(
                         confirmation_id,
@@ -1140,14 +1244,21 @@ class ApiDispatcher:
                         "confirmation": safe,
                         "message": (
                             f"Kaggle version {job.remote_version_after} was manually attached "
-                            f"to {job.kernel_id} as {job.status}. Exact-version logs, status "
-                            "refresh, output download and stop remain disabled because the "
-                            "current CLI addresses only the latest kernel version."
+                            f"to {job.kernel_id} as {job.status}. "
+                            + (
+                                "This terminal status no longer consumes an active accelerator "
+                                "session slot. "
+                                if job.status in (JobStatus.COMPLETE, JobStatus.ERROR, JobStatus.CANCELLED)
+                                else "This non-terminal status continues to reserve an active accelerator session. "
+                            )
+                            + "Exact-version status refresh, logs and output download remain available "
+                            "through the numeric version selector. Stop/delete remains disabled "
+                            "because Kaggle deletes the entire kernel, not one version."
                         ),
                     }
 
                 return 400, {
-                    "error": "resolution must be 'not_submitted' or 'submitted'."
+                    "error": "resolution must be 'not_submitted', 'submitted', or 'acknowledged_status'."
                 }
             except ControllerError as exc:
                 return 409, {"error": str(exc)}
@@ -1172,17 +1283,54 @@ class ApiDispatcher:
         if not sub_path:
             if method == "GET":
                 limit_str = query.get("limit", ["50"])[0]
-                limit = int(limit_str) if limit_str.isdigit() else 50
-                acc_filter = query.get("account", [None])[0]
-                jobs = self.runner.list_jobs(account_id=acc_filter, limit=limit)
+                try:
+                    limit = max(1, min(int(limit_str), 500))
+                except (TypeError, ValueError):
+                    limit = 50
+
+                offset_str = query.get("offset", ["0"])[0]
+                try:
+                    offset = max(0, int(offset_str))
+                except (TypeError, ValueError):
+                    offset = 0
+
+                acc_filter = (query.get("account", [None])[0] or "").strip() or None
+                statuses = [
+                    status.strip().upper()
+                    for value in query.get("status", [])
+                    for status in value.split(",")
+                    if status.strip()
+                ]
+                search = query.get("q", [""])[0]
+
+                page = self.runner.query_jobs(
+                    account_id=acc_filter,
+                    statuses=statuses or None,
+                    search=search,
+                    offset=offset,
+                    limit=limit,
+                )
+
                 out = []
-                for j in jobs:
+                for j in page["jobs"]:
                     d = j.to_dict()
                     # From the stored log snippet only; no Kaggle call.
                     d["progress"] = (parse_progress(j.last_log_snippet)
-                                     if j.status in (JobStatus.QUEUED, JobStatus.RUNNING) else None)
+                                     if j.status in (
+                                         JobStatus.SUBMITTED,
+                                         JobStatus.QUEUED,
+                                         JobStatus.RUNNING,
+                                     ) else None)
+                    d.update(self.restarter.describe(j))
                     out.append(d)
-                return 200, {"jobs": out}
+
+                return 200, {
+                    "jobs": out,
+                    "total": page["total"],
+                    "offset": offset,
+                    "limit": limit,
+                    "counts": page["counts"],
+                }
 
             elif method == "POST":
                 return 410, {
@@ -1206,10 +1354,31 @@ class ApiDispatcher:
             if not job:
                 return 404, {"error": f"Job '{job_id}' not found"}
 
-            if (job.status != JobStatus.UNKNOWN and not job.status_uncertain
-                    and (refresh or job.status in [JobStatus.QUEUED, JobStatus.RUNNING])):
+            external_reconciliation = bool(
+                job.run_origin == "external"
+                and job.external_run_key
+                and not getattr(job, "external_run_superseded", False)
+                and refresh
+            )
+            if (
+                external_reconciliation
+                or (
+                    job.status != JobStatus.UNKNOWN
+                    and not job.status_uncertain
+                    and (refresh or job.status in [
+                        JobStatus.SUBMITTED, JobStatus.QUEUED, JobStatus.RUNNING
+                    ])
+                )
+            ):
                 try:
-                    job = self.runner.check_status(job_id)
+                    # Preserve MCP/account routing instead of bypassing it with
+                    # a direct Kaggle CLI poll.
+                    provider = self.monitor.status_provider
+                    job = (
+                        provider.check_status(job_id)
+                        if provider is not None
+                        else self.runner.check_status(job_id)
+                    )
                 except Exception:
                     pass
 
@@ -1246,6 +1415,25 @@ class ApiDispatcher:
                 return 405, {"error": "Method Not Allowed"}
             return self._run_report(job_id, query.get("format", ["json"])[0])
 
+        # POST /api/runs/:id/restart  {"confirm": true}
+        if len(sub_path) == 2 and sub_path[1] == "restart":
+            if method != "POST":
+                return 405, {"error": "Method Not Allowed"}
+            if body.get("confirm") is not True:
+                return 400, {
+                    "error": (
+                        "Restart cancels only this exact queued Kaggle version and then "
+                        'queues the same notebook/account as the next version. Send "confirm": true.'
+                    )
+                }
+            try:
+                result = self.restarter.request(job_id, mode="manual")
+            except RuntimeError as exc:
+                return 409, {"error": str(exc)}
+            except Exception as exc:
+                return 502, {"error": str(exc)}
+            return 202, result
+
         # POST /api/runs/:id/stop  {"confirm": true, "save_outputs": true}
         if len(sub_path) == 2 and sub_path[1] == "stop":
             if method != "POST":
@@ -1253,9 +1441,18 @@ class ApiDispatcher:
             if body.get("confirm") is not True:
                 return 400, {"error": "Stopping deletes the kernel on Kaggle (with its earlier "
                                       "versions and their outputs). Send \"confirm\": true."}
-            from ..scheduler import stop_run
-            if not self.runner.get_job(job_id):
+            job = self.runner.get_job(job_id)
+            if not job:
                 return 404, {"error": f"Job '{job_id}' not found"}
+            if job.run_origin == "external":
+                return 409, {
+                    "error": (
+                        "KaggleFleet cannot stop an external run because its stop command "
+                        "would delete the member's kernel and earlier versions. Stop it "
+                        "directly on Kaggle.com instead."
+                    )
+                }
+            from ..scheduler import stop_run
             try:
                 result = stop_run(self.runner, job_id,
                                   save_outputs=body.get("save_outputs", True) is not False)
@@ -1263,20 +1460,87 @@ class ApiDispatcher:
                 return 502, {"error": str(e)}
             return 200, {"success": True, **result}
 
-        # POST /api/runs/:id/download
+        # GET /api/runs/:id/monitor
+        if len(sub_path) == 2 and sub_path[1] == "monitor":
+            if method != "GET":
+                return 405, {"error": "Method Not Allowed"}
+            try:
+                snapshot = self.monitor.poll(job_id)
+            except Exception as exc:
+                return 400, {"error": f"Monitor failed: {exc}"}
+            return 200, {"snapshot": snapshot.to_dict()}
+
+        # GET /api/runs/:id/outputs[?version=N]
+        if len(sub_path) == 2 and sub_path[1] == "outputs":
+            if method != "GET":
+                return 405, {"error": "Method Not Allowed"}
+            requested_version = query.get("version", [None])[0]
+            try:
+                listing = self.output_manager.list_outputs(job_id, version=requested_version)
+            except OutputError as exc:
+                return 409, {"error": str(exc)}
+            return 200, listing
+
+        # POST /api/runs/:id/download-zip
+        # Accept either the legacy single-file shape {zip: name} or the
+        # multi-select shape {zips: [name, ...]}.
+        if len(sub_path) == 2 and sub_path[1] == "download-zip":
+            if method != "POST":
+                return 405, {"error": "Method Not Allowed"}
+            destination_value = body.get("destination")
+            try:
+                destination = str(
+                    self.output_manager.resolve_api_destination_dir(
+                        job_id, destination_value, create=True
+                    )
+                )
+                if "zips" in body:
+                    result = self.output_manager.download_zips(
+                        job_id,
+                        body.get("zips"),
+                        destination,
+                        overwrite=bool(body.get("overwrite", False)),
+                        version=body.get("version"),
+                    )
+                    return (200 if result.get("success") else 207), result
+
+                zip_name = (body.get("zip") or "").strip()
+                if not zip_name:
+                    return 400, {"error": "'zip' or 'zips' is required"}
+                result = self.output_manager.download_zip(
+                    job_id,
+                    zip_name,
+                    destination,
+                    overwrite=bool(body.get("overwrite", False)),
+                    version=body.get("version"),
+                )
+            except OutputError as exc:
+                return 400, {"error": str(exc)}
+            return (200 if result.get("success") else 409), result
+
+        # POST /api/runs/:id/download — asynchronous selected-file download.
         if len(sub_path) == 2 and sub_path[1] == "download":
             if method != "POST":
                 return 405, {"error": "Method Not Allowed"}
-            custom_dir = body.get("output_path") if body else None
+            files = body.get("files")
+            if not isinstance(files, list) or not files:
+                return 400, {"error": "'files' must be a non-empty array of output file names"}
+            destination_value = body.get("destination")
             try:
-                out_dir = self.runner.download_outputs(job_id, output_dir=custom_dir)
-                job = self.runner.get_job(job_id)
-                return 200, {
-                    "success": True,
-                    "output_dir": out_dir,
-                    "job": job.to_dict() if job else None,
-                }
-            except Exception as e:
-                return 500, {"error": f"Download failed: {e}"}
+                destination = str(
+                    self.output_manager.resolve_api_destination_dir(
+                        job_id, destination_value, create=True
+                    )
+                )
+                task = self.output_download_tasks.start(
+                    job_id,
+                    files,
+                    destination,
+                    overwrite=bool(body.get("overwrite", False)),
+                    version=body.get("version"),
+                )
+            except OutputError as exc:
+                return 400, {"error": str(exc)}
+            return 202, {"task": task}
 
         return 404, {"error": "Endpoint Not Found"}

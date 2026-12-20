@@ -52,7 +52,7 @@
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="accounts"><svg class="icon"><use href="#i-users"/></svg>Accounts</button>
     <button class="tab" data-tab="launch"><svg class="icon"><use href="#i-rocket"/></svg><span>Launch<span class="label-long"> notebook</span></span></button>
-    <button class="tab" data-tab="jobs"><svg class="icon"><use href="#i-activity"/></svg>Jobs<span id="active-jobs-count" class="count hidden">0</span></button>
+    <button class="tab" data-tab="jobs"><svg class="icon"><use href="#i-activity"/></svg>Jobs<span id="active-jobs-count" class="count hidden" title="Confirmed active jobs">0</span></button>
     <button class="tab" data-tab="queue"><svg class="icon"><use href="#i-list"/></svg>Queue<span id="queue-count" class="count hidden">0</span></button>
     <button class="tab" data-tab="settings"><svg class="icon"><use href="#i-settings"/></svg>Settings</button>
   </nav>
@@ -70,7 +70,7 @@
     <div class="page-head">
       <div>
         <h2>Accounts</h2>
-        <p>Each account runs in its own sandbox. GPU hours are tracked from jobs launched here.</p>
+        <p>GPU and TPU quota is read from each Kaggle account. Running jobs are tracked by KaggleFleet.</p>
       </div>
       <div class="actions">
         <button class="btn" data-action="import"><svg class="icon"><use href="#i-import"/></svg>Import ~/.kaggle</button>
@@ -81,8 +81,8 @@
 
     <div class="stats">
       <div class="card stat"><div class="stat-label">Accounts</div><div class="stat-value" id="stat-accounts">0</div><div class="stat-note" id="stat-accounts-note">&nbsp;</div></div>
-      <div class="card stat"><div class="stat-label">GPU hours used · this week</div><div class="stat-value" id="stat-used">0</div><div class="stat-note" id="stat-used-note">tracked by KaggleFleet</div></div>
-      <div class="card stat"><div class="stat-label">GPU hours left · estimate</div><div class="stat-value" id="stat-left">0</div><div class="stat-note" id="stat-left-note">of 0 h weekly</div></div>
+      <div class="card stat"><div class="stat-label">GPU hours used · Kaggle this week</div><div class="stat-value" id="stat-used">0</div><div class="stat-note" id="stat-used-note">Kaggle quota source</div></div>
+      <div class="card stat"><div class="stat-label">GPU hours left · Kaggle</div><div class="stat-value" id="stat-left">0</div><div class="stat-note" id="stat-left-note">of 0 h weekly</div></div>
       <div class="card stat"><div class="stat-label">Running now</div><div class="stat-value" id="stat-running">0</div><div class="stat-note">queued or running jobs</div></div>
     </div>
 
@@ -104,11 +104,25 @@
     <div class="launch">
       <div>
         <div class="section-title">Notebooks</div>
+        <div class="nb-search">
+          <label for="nb-search" class="muted small">Search by notebook title</label>
+          <input id="nb-search" class="input" type="search"
+            placeholder="Type a notebook title..."
+            autocomplete="off" spellcheck="false">
+        </div>
+        <label for="nb-dir-input" class="muted small">Notebook folder (absolute path)</label>
+        <div style="display:flex;gap:8px;align-items:center;margin:8px 0;max-width:760px">
+          <input id="nb-dir-input" type="text" autocomplete="off" spellcheck="false"
+            placeholder="/path/to/your/notebooks"
+            style="flex:1;min-width:0;padding:10px 12px;border:1px solid #465164;border-radius:8px;background:#111827;color:#f9fafb">
+          <button type="button" class="btn" data-action="set-notebooks-dir">Apply &amp; rescan</button>
+        </div>
         <div class="nb-dir mono" id="nb-dir"></div>
         <div id="notebooks-list" class="nb-list"></div>
       </div>
 
       <form id="launch-form" class="card panel form" autocomplete="off">
+        <div class="panel-fields">
         <h3><svg class="icon-lg"><use href="#i-rocket"/></svg><span id="launch-heading">Run settings</span></h3>
 
         <div class="seg" id="launch-mode">
@@ -145,13 +159,19 @@
         </div>
 
         <div class="field">
-          <label for="f-title">Kernel title</label>
-          <input id="f-title" class="input" type="text" placeholder="auto from the notebook's first # heading">
+          <label for="f-title">Kernel title (Kaggle display name)</label>
+          <input id="f-title" class="input" type="text" placeholder="e.g. E2.1_baseline_fedavg_cifar100_200rounds_s44">
+          <div class="hint">Edit this name to distinguish a run, for example by adding _s44 for seed 44. The matching Kaggle slug is generated automatically.</div>
+        </div>
+        <div class="field mode-run-only">
+          <label for="f-version-label">Version name <span class="faint">(KaggleFleet label)</span></label>
+          <input id="f-version-label" class="input" type="text" maxlength="50" placeholder="e.g. CIFAR100_seed44_baseline">
+          <div class="hint">Saved in KaggleFleet and shown beside the detected Kaggle version. The Kaggle CLI Save &amp; Run All push does not set Kaggle.com's official Version Name; set that separately in Kaggle after submission.</div>
         </div>
         <div class="row-2">
           <div class="field">
-            <label for="f-slug">Kernel slug</label>
-            <input id="f-slug" class="input mono" type="text" placeholder="auto from notebook">
+            <label for="f-slug">Kernel slug (auto-generated)</label>
+            <input id="f-slug" class="input mono" type="text" placeholder="auto from kernel title" readonly>
           </div>
           <div class="field">
             <label for="f-datasets">Datasets</label>
@@ -241,7 +261,10 @@
 
         <div class="callout hidden" id="p100-note"><svg class="icon"><use href="#i-info"/></svg><span>P100 is retired on Kaggle; the run is placed on a replacement GPU.</span></div>
 
+        </div>
+        <div class="panel-footer">
         <button type="submit" class="btn btn-primary btn-block" id="btn-launch"><svg class="icon"><use href="#i-rocket"/></svg>Push &amp; run on Kaggle</button>
+        </div>
       </form>
     </div>
   </section>
@@ -254,7 +277,19 @@
         <p>Status is refreshed from Kaggle while a job is queued or running.</p>
       </div>
       <div class="actions filters">
-        <select id="jobs-filter" class="input"><option value="">All accounts</option></select>
+        <select id="jobs-filter" class="input" aria-label="Filter jobs by account"><option value="">All accounts</option></select>
+        <select id="jobs-status-filter" class="input" aria-label="Filter jobs by status">
+          <option value="">All statuses</option>
+          <option value="QUEUED">Queued</option>
+          <option value="STAGING">Staging</option>
+          <option value="SUBMITTED">Submitted</option>
+          <option value="RUNNING">Running</option>
+          <option value="UNKNOWN">Unknown</option>
+          <option value="COMPLETE">Complete</option>
+          <option value="DOWNLOADED">Downloaded</option>
+          <option value="ERROR">Error</option>
+          <option value="CANCELLED">Cancelled</option>
+        </select>
         <label class="toggle-line"><input type="checkbox" id="jobs-auto" checked>Auto-refresh</label>
         <button class="btn" data-action="reload-jobs"><svg class="icon"><use href="#i-refresh"/></svg>Refresh</button>
       </div>
@@ -450,11 +485,11 @@
     <form id="reconcile-form" class="modal-body form" autocomplete="off">
       <div class="callout warn">
         <svg class="icon"><use href="#i-info"/></svg>
-        <span>This is a manual evidence record, not a Kaggle lookup. Open the exact kernel on Kaggle, inspect its version history, and enter the version ID and state shown for that exact version. Do not use a newer or unrelated version.</span>
+        <span id="reconcile-callout">This is a manual evidence record. Verify the exact notebook version and current session status on Kaggle before recording it.</span>
       </div>
       <div id="reconcile-target" class="review-hash"></div>
       <div class="field">
-        <label for="reconcile-version">Exact Kaggle version ID</label>
+        <label id="reconcile-version-label" for="reconcile-version">Exact Kaggle version ID</label>
         <input id="reconcile-version" class="input mono" type="text" inputmode="numeric" pattern="[1-9][0-9]{0,31}" maxlength="32" required placeholder="Numeric script version ID">
       </div>
       <div class="field">
@@ -476,7 +511,7 @@
         <input id="reconcile-ack" type="checkbox" required>
         I verified this exact kernel and version on Kaggle; the version ID and observed status above match that page.
       </label>
-      <div class="hint">For operator-attested versions, automatic status refresh, logs, output download and kernel deletion stay disabled because the current Kaggle CLI commands address the latest kernel version rather than a pinned version.</div>
+      <div class="hint" id="reconcile-hint">Verify the current status for the exact Kaggle version before recording it.</div>
       <div class="modal-foot">
         <button type="button" class="btn" data-close>Cancel</button>
         <button type="submit" class="btn btn-primary" id="btn-reconcile-submit">Record verification</button>
@@ -624,6 +659,47 @@
       <span class="left mono" id="files-dir"></span>
       <a class="btn" id="files-report" target="_blank" rel="noopener"><svg class="icon"><use href="#i-report"/></svg>Run report</a>
       <button class="btn" data-close>Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- ====================== MODAL: REMOTE KAGGLE OUTPUTS ====================== -->
+<div id="remote-outputs-modal" class="modal-bg hidden">
+  <div class="card modal wide">
+    <div class="modal-head">
+      <svg class="icon-lg"><use href="#i-download"/></svg>
+      <h3>Download Kaggle outputs</h3>
+      <span class="mono small faint" id="remote-outputs-job"></span>
+      <button class="btn btn-ghost icon-btn" data-close aria-label="Close outputs"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal-body">
+      <div class="callout" id="remote-outputs-meta">Loading the exact Kaggle version…</div>
+      <div class="row-2 hidden" id="remote-outputs-version-fallback" style="margin-top:12px">
+        <div class="field">
+          <label for="remote-outputs-version-input">Exact Kaggle version</label>
+          <input id="remote-outputs-version-input" class="input mono" type="number" min="1" step="1" placeholder="Version shown on Kaggle">
+        </div>
+        <div class="actions" style="align-items:flex-end">
+          <button class="btn" data-action="remote-outputs-load-version">Load version</button>
+        </div>
+      </div>
+      <div class="field" style="margin-top:12px">
+        <label for="remote-outputs-destination">Destination directory under KaggleFleet outputs</label>
+        <input id="remote-outputs-destination" class="input mono" type="text" autocomplete="off" spellcheck="false" placeholder="experiment/seed-44">
+        <div class="hint">Relative paths are created under the configured outputs directory. Absolute paths are accepted only beneath that root; symbolic-link paths are refused.</div>
+      </div>
+      <div class="files-list remote-output-list" id="remote-outputs-list" style="margin-top:12px"></div>
+      <div id="remote-download-progress" class="progress-box hidden" style="margin-top:12px">
+        <div class="meter-row"><span id="remote-download-status">Preparing download…</span><strong id="remote-download-percent">—</strong></div>
+        <div class="meter"><span id="remote-download-meter" style="width:0%"></span></div>
+        <p class="hint" id="remote-download-detail" style="margin-top:6px"></p>
+      </div>
+      <p class="hint" id="remote-outputs-location" style="margin-top:10px"></p>
+      <p class="hint">Select one or more output files. Files are saved individually from this exact version; ZIP archives are not extracted. Checkpoint files remain excluded.</p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" data-close>Close</button>
+      <button class="btn btn-primary" data-action="remote-outputs-download-selected">Download selected files</button>
     </div>
   </div>
 </div>

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -174,7 +174,7 @@ class NotebookRegistry:
         if not isinstance(nid, str) or not nid.strip():
             raise RegistryError("notebook_id must be a non-empty string.")
 
-        now = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(UTC).isoformat()
         entry = RegisteredNotebook(
             notebook_id=nid,
             owner_type=owner_type,
@@ -248,7 +248,7 @@ class NotebookRegistry:
             if entry.owner_type == OwnerType.MEMBER and not entry.notebook_url:
                 raise RegistryError("Member notebooks need a Kaggle notebook URL.")
 
-            entry.updated_at = datetime.now(timezone.utc).isoformat()
+            entry.updated_at = datetime.now(UTC).isoformat()
             entries[index] = entry.to_dict()
             doc["notebooks"] = entries
             self.storage.save_registry(doc)
