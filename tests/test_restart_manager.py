@@ -684,7 +684,7 @@ class TestQueuedJobRestarter(unittest.TestCase):
         self.assertEqual(captured["options"].account_id, self.account.id)
         self.assertEqual(captured["options"].slug, self.job.kernel_slug)
         self.assertEqual(captured["options"].title, self.job.title)
-        self.assertEqual(captured["options"].notebook, str(self.notebook))
+        self.assertEqual(captured["options"].notebook, str(self.notebook.resolve()))
 
     def test_dispatched_replacement_uses_same_account_slug_and_marks_parent_replaced(self):
         parent = self.runner.get_job(self.job.id)

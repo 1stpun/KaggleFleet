@@ -88,6 +88,7 @@ class TestMCPRedirectDownloader(unittest.TestCase):
         ])
         downloader = MCPRedirectDownloader(opener=opener, max_bytes=1024 * 1024)
         with tempfile.TemporaryDirectory() as directory:
+            directory = str(Path(directory).resolve())
             dest = Path(directory) / "stats.zip"
             result = downloader.download(
                 "https://www.kaggleusercontent.com/start?signature=private", dest
@@ -107,6 +108,7 @@ class TestMCPRedirectDownloader(unittest.TestCase):
         })])
         downloader = MCPRedirectDownloader(opener=opener)
         with tempfile.TemporaryDirectory() as directory:
+            directory = str(Path(directory).resolve())
             with self.assertRaisesRegex(MCPDownloadError, "host allow-list"):
                 downloader.download(
                     "https://www.kaggleusercontent.com/start.zip?sig=secret",
@@ -123,6 +125,7 @@ class TestMCPRedirectDownloader(unittest.TestCase):
             "https://example.com/file.zip",
         )
         with tempfile.TemporaryDirectory() as directory:
+            directory = str(Path(directory).resolve())
             for url in bad_urls:
                 with self.subTest(url=url):
                     with self.assertRaises(MCPDownloadError):
@@ -131,6 +134,7 @@ class TestMCPRedirectDownloader(unittest.TestCase):
 
     def test_rejects_oversize_and_invalid_zip_responses(self):
         with tempfile.TemporaryDirectory() as directory:
+            directory = str(Path(directory).resolve())
             too_large = FakeOpener([FakeResponse(
                 b"x" * 100,
                 headers={"Content-Length": "100"},
@@ -150,6 +154,7 @@ class TestMCPRedirectDownloader(unittest.TestCase):
 
     def test_rejects_length_mismatch_and_redirect_loop(self):
         with tempfile.TemporaryDirectory() as directory:
+            directory = str(Path(directory).resolve())
             truncated = FakeOpener([FakeResponse(
                 _zip_bytes(), headers={"Content-Length": str(len(_zip_bytes()) + 10)}
             )])
@@ -170,6 +175,7 @@ class TestMCPRedirectDownloader(unittest.TestCase):
 
     def test_refuses_existing_destination_and_accepts_individual_file_name(self):
         with tempfile.TemporaryDirectory() as directory:
+            directory = str(Path(directory).resolve())
             dest = Path(directory) / "exists.zip"
             dest.write_bytes(b"existing")
             downloader = MCPRedirectDownloader(opener=FakeOpener([]))
@@ -228,6 +234,7 @@ class TestMCPOutputAdapter(unittest.TestCase):
         listed = adapter.list_outputs(job, "7")
         self.assertEqual([item.name for item in listed], ["stats.zip"])
         with tempfile.TemporaryDirectory() as directory:
+            directory = str(Path(directory).resolve())
             dest = Path(directory) / "stats.zip"
             self.assertEqual(adapter.download_output_zip(job, "7", "stats.zip", dest), dest)
             self.assertTrue(zipfile.is_zipfile(dest))

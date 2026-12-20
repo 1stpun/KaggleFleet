@@ -22,7 +22,7 @@ from kaggle_fleet.storage import StorageEngine
 
 class _Base(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
         self.storage = StorageEngine(base_dir=self.tmp / "hub")
         self.accounts = AccountManager(storage=self.storage)
         self.account = self.accounts.add_account(

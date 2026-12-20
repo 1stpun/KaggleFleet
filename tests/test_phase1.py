@@ -48,7 +48,7 @@ def code_cell(src: str, outputs: list | None = None) -> dict:
 
 class Phase1Base(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="kf_phase1_"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="kf_phase1_")).resolve()
         self.nb_dir = self.tmp / "nbs"
         self.nb_dir.mkdir()
         self.write_nb("train.ipynb", notebook([code_cell("print('hi')")]))
