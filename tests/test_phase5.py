@@ -408,8 +408,11 @@ class TestAccountBundle(Phase1Base):
         self.assertEqual(code, 0, text)
         data = json.loads(text)
         self.assertTrue(data["encrypted"])
-        self.assertNotIn("k1", text)
-        self.assertNotIn("rt-secret", text)
+        # The CLI echoes the caller-selected path; do not scan it for secrets.
+        public_result = {key: value for key, value in data.items() if key != "path"}
+        public_text = json.dumps(public_result)
+        self.assertNotIn("k1", public_text)
+        self.assertNotIn("rt-secret", public_text)
 
         code, text = self.run_cli("account", "export", "--format", "csv", "--json")
         self.assertEqual(code, 0)
